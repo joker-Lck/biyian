@@ -1,11 +1,14 @@
-"""开源算法核心：笔迹图像量化特征提取与相似度评分。
+"""算法核心 v2：配准 + 单字级结构比对 + 背景分布归一化（全部开源、可复算）。
 
-算法组件（全部开源）：
-- OpenCV：ORB 关键点匹配、Hu 矩、轮廓/投影特征、霍夫倾斜估计
-- scikit-image：SSIM 结构相似度、LBP 纹理
-- NumPy：梯度方向直方图（HOG 简化版）、直方图相关性
+相对 v1 的变化（2026-12 改造）：
+- 预处理：墨迹 PCA 主轴摆正 + letterbox 保纵横比（替代拉伸 512×512，消除形变失真）；
+- 比对：双向 ECC 配准后逐字对齐比对；全局 Hu 矩与投影长期饱和（0.97~1.00 / 0.87~0.95），
+  移出主评分，由字级形体/结构与笔画宽度分布替代；
+- 分项对「背景配对分布」做经验 CDF 归一化（app.calib），替代魔法缩放系数，天然去饱和；
+- 对称性：raw 双向取均值后再归一化，交换检材/样本得分严格一致。
 
-输出：0-100 相似度分 + 分项得分（供 VLM 解释与报告展示）。
+输出接口与 v1 兼容：prepare / compare_prepared / compare_images / score_band，
+components 各分项含 similarity 与 desc（report/compare/rating 只依赖这两个字段）。
 """
 from __future__ import annotations
 
@@ -15,6 +18,28 @@ try:
     import cv2
 except ImportError as err:  # pragma: no cover
     raise RuntimeError("算法核心需要 opencv-python-headless：pip install opencv-python-headless") from err
+
+SIZE = 512
+CHAR_PX = 64
+
+# 分项权重（背景 CDF 归一化后的加权融合）
+WEIGHTS = {
+    "char_struct": 0.35,   # 单字形体/结构对齐度（替代饱和的 Hu/投影）
+    "stroke": 0.15,        # 笔画宽度分布（笔痕/提按）
+    "block_hog": 0.15,     # 分块运笔方向
+    "texture_lbp": 0.10,   # 灰度纹理（二值化会丢掉的书写质感）
+    "ssim": 0.15,          # 配准后全局结构
+    "orb_matches": 0.10,   # 局部关键点（双向 ratio 取均值）
+}
+
+COMPONENT_LABELS = {
+    "char_struct": "单字形体/结构",
+    "stroke": "笔画宽度分布",
+    "block_hog": "分块运笔方向",
+    "texture_lbp": "灰度纹理",
+    "ssim": "全局结构 SSIM",
+    "orb_matches": "ORB 关键点匹配",
+}
 
 
 def _to_gray(png_bytes: bytes) -> np.ndarray:
@@ -26,69 +51,192 @@ def _to_gray(png_bytes: bytes) -> np.ndarray:
 
 
 def _binarize(gray: np.ndarray) -> np.ndarray:
-    """Otsu 二值化，笔迹为白底黑字 → 反转为前景=1。"""
+    """Otsu 二值化，笔迹为白底黑字 → 反转为前景=255。"""
     _, bw = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
     return bw
 
 
-def _normalize(bw: np.ndarray, size: int = 512) -> np.ndarray:
-    """裁到墨迹外接框并缩放到统一尺寸。"""
-    ys, xs = np.where(bw > 0)
-    if len(xs) == 0:
-        return cv2.resize(bw, (size, size))
-    pad = 8
-    y0, y1 = max(0, ys.min() - pad), min(bw.shape[0], ys.max() + pad)
-    x0, x1 = max(0, xs.min() - pad), min(bw.shape[1], xs.max() + pad)
-    crop = bw[y0:y1, x0:x1]
-    return cv2.resize(crop, (size, size), interpolation=cv2.INTER_AREA)
+# ---------------------------------------------------------------- 归一化
 
-
-def _deskew(bw: np.ndarray) -> np.ndarray:
-    """基于墨迹最小外接矩形估计倾斜并摆正。"""
+def _pca_angle(bw: np.ndarray) -> float:
+    """墨迹点云主轴相对水平线的夹角（(-90, 90]，逐图确定性）。"""
     ys, xs = np.where(bw > 0)
     if len(xs) < 20:
-        return bw
-    pts = np.column_stack([xs, ys]).astype(np.float32)
-    rect = cv2.minAreaRect(pts)
-    angle = rect[2]
-    if angle > 45:
-        angle -= 90
-    if abs(angle) < 0.5 or abs(angle) > 15:
-        return bw
-    h, w = bw.shape
+        return 0.0
+    pts = np.column_stack([xs, ys]).astype(np.float64)
+    cov = np.cov(pts.T)
+    eigvals, eigvecs = np.linalg.eigh(cov)
+    v = eigvecs[:, int(np.argmax(eigvals))]
+    angle = float(np.degrees(np.arctan2(v[1], v[0])))
+    if angle > 90:
+        angle -= 180
+    elif angle <= -90:
+        angle += 180
+    return angle
+
+
+def _rotate(img: np.ndarray, angle: float, binary: bool) -> np.ndarray:
+    if abs(angle) < 0.3:
+        return img
+    h, w = img.shape
     M = cv2.getRotationMatrix2D((w / 2, h / 2), angle, 1.0)
-    return cv2.warpAffine(bw, M, (w, h), flags=cv2.INTER_NEAREST)
+    flags = cv2.INTER_NEAREST if binary else cv2.INTER_LINEAR
+    border = cv2.BORDER_CONSTANT
+    return cv2.warpAffine(img, M, (w, h), flags=flags, borderMode=border, borderValue=0 if binary else 255)
 
 
-# ---------------------------------------------------------------- 特征
-
-def orb_matches(img_a: np.ndarray, img_b: np.ndarray) -> dict:
-    """ORB 关键点匹配：匹配数、内点比例（ratio test）。"""
-    orb = cv2.ORB_create(nfeatures=800)
-    ka, da = orb.detectAndCompute(img_a, None)
-    kb, db = orb.detectAndCompute(img_b, None)
-    if da is None or db is None or len(ka) < 4 or len(kb) < 4:
-        return {"keypoints": (len(ka or []), len(kb or [])), "matches": 0, "good_ratio": 0.0}
-    bf = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=False)
-    knn = bf.knnMatch(da, db, k=2)
-    good = [m for m, n in (p for p in knn if len(p) == 2) if m.distance < 0.75 * n.distance]
-    return {
-        "keypoints": (len(ka), len(kb)),
-        "matches": len(good),
-        "good_ratio": round(len(good) / max(1, min(len(ka), len(kb))), 4),
-    }
+def _ink_bbox(bw: np.ndarray, pad: int = 6) -> tuple[int, int, int, int]:
+    ys, xs = np.where(bw > 0)
+    h, w = bw.shape
+    if len(xs) == 0:
+        return 0, 0, w, h
+    return (max(0, int(xs.min()) - pad), max(0, int(ys.min()) - pad),
+            min(w, int(xs.max()) + pad + 1), min(h, int(ys.max()) + pad + 1))
 
 
-def hu_distance(img_a: np.ndarray, img_b: np.ndarray) -> float:
-    """Hu 矩对数距离（越小越相似）。"""
-    ma = cv2.HuMoments(cv2.moments(img_a)).flatten()
-    mb = cv2.HuMoments(cv2.moments(img_b)).flatten()
-    return float(cv2.matchShapes(img_a, img_b, cv2.CONTOURS_MATCH_I1, 0))
+def _letterbox(img: np.ndarray, bbox: tuple[int, int, int, int], bg: int, size: int = SIZE) -> np.ndarray:
+    """按墨迹外接框裁剪后等比缩放，居中贴到 size×size（不拉伸）。"""
+    x0, y0, x1, y1 = bbox
+    crop = img[y0:y1, x0:x1]
+    if crop.size == 0:
+        return np.full((size, size), bg, img.dtype)
+    h, w = crop.shape
+    scale = (size - 16) / max(h, w)
+    nh, nw = max(1, int(round(h * scale))), max(1, int(round(w * scale)))
+    resized = cv2.resize(crop, (nw, nh), interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR)
+    canvas = np.full((size, size), bg, img.dtype)
+    y_off, x_off = (size - nh) // 2, (size - nw) // 2
+    canvas[y_off:y_off + nh, x_off:x_off + nw] = resized
+    return canvas
 
 
-def hog_hist(gray_a: np.ndarray, gray_b: np.ndarray, bins: int = 36) -> float:
-    """梯度方向直方图相关性（笔画走势分布），返回 [-1,1]。"""
-    return _hog_corr(_hog_vector(gray_a, bins), _hog_vector(gray_b, bins))
+# ---------------------------------------------------------------- 字级切分
+
+def _char_masks(bw: np.ndarray) -> list[np.ndarray]:
+    """连通域按空间邻近聚成「字」，按 x 从左到右返回掩膜列表。"""
+    n, labels, stats, cents = cv2.connectedComponentsWithStats(bw, 8)
+    comps = []
+    h, w = bw.shape
+    min_area = max(40, int(0.0003 * h * w))
+    for i in range(1, n):
+        x, y, w_, h_, area = stats[i]
+        if area < min_area or w_ < 4 or h_ < 4:
+            continue
+        comps.append({"i": i, "bbox": (int(x), int(y), int(x + w_), int(y + h_)),
+                      "cx": float(cents[i][0])})
+    if not comps:
+        return []
+    ws = sorted(max(1, c["bbox"][2] - c["bbox"][0]) for c in comps)
+    gap = max(10.0, 0.8 * float(ws[len(ws) // 2]))
+    parent = list(range(len(comps)))
+
+    def find(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for a in range(len(comps)):
+        for b in range(a + 1, len(comps)):
+            ax0, ay0, ax1, ay1 = comps[a]["bbox"]
+            bx0, by0, bx1, by1 = comps[b]["bbox"]
+            if (ax0 - gap < bx1 and bx0 - gap < ax1
+                    and ay0 - gap < by1 and by0 - gap < ay1):
+                parent[find(a)] = find(b)
+    groups: dict[int, list[int]] = {}
+    for i, c in enumerate(comps):
+        groups.setdefault(find(i), []).append(c["i"])
+    out = []
+    for idxs in groups.values():
+        m = np.isin(labels, idxs)
+        if int(m.sum()) >= 50:
+            ys, xs = np.where(m)
+            out.append((float(xs.mean()), m))
+    out.sort(key=lambda t: t[0])
+    return [m for _, m in out]
+
+
+def _char_boxes(masks: list[np.ndarray]) -> list[dict]:
+    """每个字块的质心/尺寸/主轴角。"""
+    boxes = []
+    for m in masks:
+        ys, xs = np.where(m)
+        if len(xs) < 10:
+            boxes.append({"cx": 0.0, "cy": 0.0, "w": 1.0, "h": 1.0, "axis": 0.0})
+            continue
+        cx, cy = float(xs.mean()), float(ys.mean())
+        w = float(xs.max() - xs.min() + 1)
+        h = float(ys.max() - ys.min() + 1)
+        pts = np.column_stack([xs, ys]).astype(np.float64)
+        cov = np.cov(pts.T)
+        eigvals, eigvecs = np.linalg.eigh(cov)
+        v = eigvecs[:, int(np.argmax(eigvals))]
+        axis = float(np.degrees(np.arctan2(v[1], v[0])))
+        if axis > 90:
+            axis -= 180
+        elif axis <= -90:
+            axis += 180
+        boxes.append({"cx": cx, "cy": cy, "w": w, "h": h, "axis": axis})
+    return boxes
+
+
+def _align_chars(ba: list[dict], bb: list[dict]) -> list[tuple[int, int]]:
+    """字序列对齐：等长按序 zip；不等长用 DTW（局部代价=位置+字径差）。"""
+    na, nb = len(ba), len(bb)
+    if na == 0 or nb == 0:
+        return []
+    if na == nb:
+        return [(i, i) for i in range(na)]
+    cost = np.zeros((na, nb))
+    for i in range(na):
+        for j in range(nb):
+            dpos = abs(ba[i]["cx"] - bb[j]["cx"]) / 512.0 + abs(ba[i]["cy"] - bb[j]["cy"]) / 512.0
+            dsize = abs(np.log((ba[i]["w"] + 1) / (bb[j]["w"] + 1)))
+            cost[i, j] = dpos + dsize
+    INF = float("inf")
+    dp = np.full((na + 1, nb + 1), INF)
+    bk = np.zeros((na + 1, nb + 1), dtype=np.int8)
+    dp[0, 0] = 0.0
+    for i in range(1, na + 1):
+        for j in range(1, nb + 1):
+            cands = (dp[i - 1, j - 1], dp[i - 1, j], dp[i, j - 1])
+            k = int(np.argmin(cands))
+            dp[i, j] = cands[k] + cost[i - 1, j - 1]
+            bk[i, j] = k
+    pairs = []
+    i, j = na, nb
+    while i > 0 and j > 0:
+        pairs.append((i - 1, j - 1))
+        k = int(bk[i, j])
+        if k == 0:
+            i, j = i - 1, j - 1
+        elif k == 1:
+            i -= 1
+        else:
+            j -= 1
+    pairs.reverse()
+    return pairs
+
+
+# ---------------------------------------------------------------- 分项 raw 值
+
+def _ssim_gray(a: np.ndarray, b: np.ndarray) -> float:
+    a = a.astype(np.float64)
+    b = b.astype(np.float64)
+    try:
+        from skimage.metrics import structural_similarity
+        return float(structural_similarity(a, b))
+    except Exception:  # noqa: BLE001
+        L, K1, K2 = 255.0, 0.01, 0.03
+        C1, C2 = (K1 * L) ** 2, (K2 * L) ** 2
+        ksize = (11, 11)
+        mu_a = cv2.GaussianBlur(a, ksize, 1.5)
+        mu_b = cv2.GaussianBlur(b, ksize, 1.5)
+        var_a = np.maximum(cv2.GaussianBlur(a * a, ksize, 1.5) - mu_a ** 2, 0.0)
+        var_b = np.maximum(cv2.GaussianBlur(b * b, ksize, 1.5) - mu_b ** 2, 0.0)
+        cov = cv2.GaussianBlur(a * b, ksize, 1.5) - mu_a * mu_b
+        m = ((2 * mu_a * mu_b + C1) * (2 * cov + C2)) / ((mu_a ** 2 + mu_b ** 2 + C1) * (var_a + var_b + C2))
+        return float(np.clip(m.mean(), -1.0, 1.0))
 
 
 def _hog_vector(gray: np.ndarray, bins: int = 36) -> np.ndarray:
@@ -103,114 +251,184 @@ def _hog_vector(gray: np.ndarray, bins: int = 36) -> np.ndarray:
     return h / s if s else h
 
 
-def _hog_corr(ha: np.ndarray, hb: np.ndarray) -> float:
-    return float(np.corrcoef(ha, hb)[0, 1]) if ha.std() > 0 and hb.std() > 0 else 0.0
+def _hist_corr(ha: np.ndarray, hb: np.ndarray) -> float:
+    if ha.std() == 0 or hb.std() == 0:
+        return 0.0
+    return float(np.corrcoef(ha, hb)[0, 1])
 
 
-def projection_corr(img_a: np.ndarray, img_b: np.ndarray) -> float:
-    """水平/垂直投影轮廓相关性（布局分布）。"""
-    def proj(img):
-        h = img.astype(np.float32).sum(axis=1)
-        w = img.astype(np.float32).sum(axis=0)
-        return h / (h.sum() + 1e-6), w / (w.sum() + 1e-6)
-    ha, wa = proj(img_a)
-    hb, wb = proj(img_b)
-    n = min(len(ha), len(hb))
-    c1 = float(np.corrcoef(ha[:n], hb[:n])[0, 1]) if ha[:n].std() > 0 else 0.0
-    m = min(len(wa), len(wb))
-    c2 = float(np.corrcoef(wa[:m], wb[:m])[0, 1]) if wa[:m].std() > 0 else 0.0
-    return float(np.nanmean([c1, c2]))
+def _hog_grid(gray: np.ndarray, grid: int = 3) -> list[np.ndarray]:
+    h, w = gray.shape
+    out = []
+    for gy in range(grid):
+        for gx in range(grid):
+            blk = gray[gy * h // grid:(gy + 1) * h // grid, gx * w // grid:(gx + 1) * w // grid]
+            out.append(_hog_vector(blk))
+    return out
 
 
-def ssim_score(img_a: np.ndarray, img_b: np.ndarray) -> float:
-    """结构相似度（0~1）。优先 skimage，缺失时回退纯 numpy 实现。"""
-    a = cv2.resize(img_a, (256, 256)).astype(np.float64)
-    b = cv2.resize(img_b, (256, 256)).astype(np.float64)
+def _lbp_hist(gray: np.ndarray, bw: np.ndarray) -> np.ndarray:
+    """墨迹邻域的 8 邻域 LBP → 256 bin 直方图（排除空白背景主导）。"""
+    g = gray.astype(np.int16)
+    codes = np.zeros(g.shape, dtype=np.uint8)
+    shifts = [(-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1)]
+    for k, (dy, dx) in enumerate(shifts):
+        nb = np.roll(np.roll(g, dy, 0), dx, 1)
+        codes |= ((g >= nb).astype(np.uint8) << k)
+    mask = cv2.dilate(bw, np.ones((5, 5), np.uint8)) > 0
+    sel = codes[mask]
+    if sel.size == 0:
+        return np.zeros(256)
+    hist, _ = np.histogram(sel, bins=256, range=(0, 256))
+    s = hist.sum()
+    return hist.astype(np.float64) / s if s else hist.astype(np.float64)
+
+
+def _pixel_widths(bw: np.ndarray) -> np.ndarray:
+    core = cv2.erode(bw, np.ones((3, 3), np.uint8)) > 0
+    dt = cv2.distanceTransform(bw, cv2.DIST_L2, 3)
+    v = dt[core]
+    return (v * 2) if v.size else np.array([])
+
+
+def _stroke_hist_sim(bw_a: np.ndarray, bw_b: np.ndarray) -> float:
+    """笔画宽度直方图交集（0~1，越高越相似）。"""
+    wa, wb = _pixel_widths(bw_a), _pixel_widths(bw_b)
+    if wa.size < 20 or wb.size < 20:
+        return 0.0
+    bins = np.linspace(0, 24, 25)
+    ha, _ = np.histogram(wa, bins=bins)
+    hb, _ = np.histogram(wb, bins=bins)
+    ha = ha / ha.sum()
+    hb = hb / hb.sum()
+    return float(np.minimum(ha, hb).sum())
+
+
+def _orb_raw(bw_a: np.ndarray, bw_b: np.ndarray) -> float:
+    """单向 ORB ratio test 优质匹配占比（双向在上层取均值）。"""
+    orb = cv2.ORB_create(nfeatures=800)
+    ka, da = orb.detectAndCompute(bw_a, None)
+    kb, db = orb.detectAndCompute(bw_b, None)
+    if da is None or db is None or len(ka) < 4 or len(kb) < 4:
+        return 0.0
+    bf = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=False)
+    knn = bf.knnMatch(da, db, k=2)
+    good = [m for m, n in (p for p in knn if len(p) == 2) if m.distance < 0.75 * n.distance]
+    return len(good) / max(1, min(len(ka), len(kb)))
+
+
+def _crop_resize(mask: np.ndarray, size: int) -> np.ndarray:
+    ys, xs = np.where(mask)
+    if len(xs) == 0:
+        return np.zeros((size, size), np.uint8)
+    m = (mask[ys.min():ys.max() + 1, xs.min():xs.max() + 1]).astype(np.uint8) * 255
+    return cv2.resize(m, (size, size), interpolation=cv2.INTER_AREA)
+
+
+def _char_struct(ba_boxes: list[dict], ba_masks: list[np.ndarray],
+                 bb_boxes: list[dict], bb_masks: list[np.ndarray]) -> float:
+    """逐字形体（字径/字轴）+ 字内结构 SSIM，聚合 = 0.7 均值 + 0.3 最差 30%。"""
+    pairs = _align_chars(ba_boxes, bb_boxes)
+    if not pairs:
+        return 0.0
+    scores = []
+    for i, j in pairs:
+        ra, rb = ba_boxes[i], bb_boxes[j]
+        ratio_w = min(ra["w"], rb["w"]) / max(ra["w"], rb["w"], 1.0)
+        ratio_h = min(ra["h"], rb["h"]) / max(ra["h"], rb["h"], 1.0)
+        d_axis = abs(ra["axis"] - rb["axis"])
+        if d_axis > 90:
+            d_axis = 180 - d_axis
+        axis_s = 1.0 - min(d_axis, 45.0) / 45.0
+        ca = _crop_resize(ba_masks[i], CHAR_PX)
+        cb = _crop_resize(bb_masks[j], CHAR_PX)
+        ssim_s = max(0.0, _ssim_gray(ca, cb))
+        scores.append(0.3 * float(np.sqrt(ratio_w * ratio_h)) + 0.3 * axis_s + 0.4 * ssim_s)
+    if not scores:
+        return 0.0
+    arr = np.array(scores)
+    mean = float(arr.mean())
+    k = max(1, int(np.ceil(len(arr) * 0.3)))
+    worst = float(np.sort(arr)[:k].mean())
+    return 0.7 * mean + 0.3 * worst
+
+
+def _ecc_align(ref_gray: np.ndarray, mov: dict) -> tuple[np.ndarray, np.ndarray, list[np.ndarray]]:
+    """把 mov 的灰度/二值/字块对齐到 ref 坐标系。ECC 失败时原样返回。"""
+    criteria = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 60, 1e-5)
+    warp = np.eye(2, 3, dtype=np.float32)
     try:
-        from skimage.metrics import structural_similarity
-        return float(structural_similarity(a, b))
+        _, warp = cv2.findTransformECC(
+            ref_gray.astype(np.float32) / 255.0, mov["gray"].astype(np.float32) / 255.0,
+            warp, cv2.MOTION_EUCLIDEAN, criteria, None, 5)
     except Exception:  # noqa: BLE001
-        return _ssim_numpy(a, b)
+        return mov["gray"], mov["bw"], mov["char_masks"]
+    h, w = ref_gray.shape
+    gray_a = cv2.warpAffine(mov["gray"], warp, (w, h), flags=cv2.INTER_LINEAR, borderValue=255)
+    bw_a = cv2.warpAffine(mov["bw"], warp, (w, h), flags=cv2.INTER_NEAREST, borderValue=0)
+    masks = [cv2.warpAffine(m.astype(np.uint8), warp, (w, h), flags=cv2.INTER_NEAREST) > 0
+             for m in mov["char_masks"]]
+    return gray_a, bw_a, masks
 
 
-def _ssim_numpy(a: np.ndarray, b: np.ndarray) -> float:
-    """纯 numpy 实现的 SSIM（11x11 高斯窗口），与 skimage 默认路径等价。"""
-    L = 255.0
-    K1, K2 = 0.01, 0.03
-    C1, C2 = (K1 * L) ** 2, (K2 * L) ** 2
-    ksize = (11, 11)
-    mu_a = cv2.GaussianBlur(a, ksize, 1.5)
-    mu_b = cv2.GaussianBlur(b, ksize, 1.5)
-    mu_a2 = cv2.GaussianBlur(a * a, ksize, 1.5)
-    mu_b2 = cv2.GaussianBlur(b * b, ksize, 1.5)
-    mu_ab = cv2.GaussianBlur(a * b, ksize, 1.5)
-    var_a = np.maximum(mu_a2 - mu_a ** 2, 0.0)
-    var_b = np.maximum(mu_b2 - mu_b ** 2, 0.0)
-    cov = mu_ab - mu_a * mu_b
-    ssim_map = ((2 * mu_a * mu_b + C1) * (2 * cov + C2)) / (
-        (mu_a ** 2 + mu_b ** 2 + C1) * (var_a + var_b + C2)
-    )
-    return float(np.clip(ssim_map.mean(), -1.0, 1.0))
+def _one_way(pa: dict, pb: dict) -> dict:
+    """单向分项 raw（越高越相似）。配准 B→A 后在 A 的坐标系里比对。"""
+    gray_b, bw_b, masks_b = _ecc_align(pa["gray"], pb)
+    boxes_b = _char_boxes(masks_b)
+
+    char_struct = _char_struct(pa["char_boxes"], pa["char_masks"], boxes_b, masks_b)
+    stroke = _stroke_hist_sim(pa["bw"], bw_b)
+    ga = _hog_grid(pa["gray"])
+    gb = _hog_grid(gray_b)
+    block_hog = float(np.mean([_hist_corr(x, y) for x, y in zip(ga, gb)]))
+    texture = _hist_corr(_lbp_hist(pa["gray"], pa["bw"]), _lbp_hist(gray_b, bw_b))
+    ssim = max(0.0, _ssim_gray(pa["bw"].astype(np.float64), bw_b.astype(np.float64)))
+    orb = _orb_raw(pa["bw"], bw_b)
+    return {"char_struct": char_struct, "stroke": stroke, "block_hog": block_hog,
+            "texture_lbp": texture, "ssim": ssim, "orb_matches": orb}
 
 
-def ink_ratio(bw: np.ndarray) -> float:
-    return float((bw > 0).mean())
+def raw_pair(pa: dict, pb: dict) -> dict:
+    """对称 raw：双向单向值取均值（交换输入结果严格一致）。"""
+    ab = _one_way(pa, pb)
+    ba = _one_way(pb, pa)
+    return {k: 0.5 * (ab[k] + ba[k]) for k in ab}
 
 
-# ---------------------------------------------------------------- 融合评分
-
-WEIGHTS = {
-    "orb": 0.30,
-    "ssim": 0.25,
-    "hog": 0.20,
-    "hu": 0.15,
-    "proj": 0.10,
-}
-
+# ---------------------------------------------------------------- 对外接口
 
 def prepare(png_bytes: bytes) -> dict:
-    """单图一次预处理（批量比对复用）：归一化墨迹 + 梯度直方图 + 墨量。"""
+    """单图一次预处理（批量比对复用）：摆正 + letterbox + 字块 + 纹理特征。"""
     g = _to_gray(png_bytes)
-    bw = _normalize(_deskew(_binarize(g)))
-    return {"bw": bw, "hog": _hog_vector(g), "ink": ink_ratio(bw)}
+    bw = _binarize(g)
+    angle = _pca_angle(bw)
+    g = _rotate(g, angle, binary=False)
+    bw = _rotate(bw, angle, binary=True)
+    bbox = _ink_bbox(bw)
+    gray = _letterbox(g, bbox, bg=255)
+    bw_l = _letterbox(bw, bbox, bg=0)
+    masks = _char_masks(bw_l)
+    return {"gray": gray, "bw": bw_l,
+            "char_masks": masks, "char_boxes": _char_boxes(masks),
+            "ink": ink_ratio(bw_l)}
 
 
 def compare_prepared(pa: dict, pb: dict) -> dict:
-    """量化比对两张已预处理图片，返回分项得分与综合相似度（0-100）。"""
-    ba, bb = pa["bw"], pb["bw"]
-    orb = orb_matches(ba, bb)
-    hu = hu_distance(ba, bb)
-    hog = _hog_corr(pa["hog"], pb["hog"])
-    proj = projection_corr(ba, bb)
-    ssim = ssim_score(ba, bb)
-
-    # 归一化到 0~1（越高越相似）
-    orb_s = min(1.0, orb["good_ratio"] * 2.5)          # good_ratio 0.4 → 1.0
-    hu_s = max(0.0, 1.0 - min(hu, 1.0))                # 距离 0 → 1.0
-    hog_s = max(0.0, min(1.0, (hog + 1) / 2))          # 相关系数 -1~1 → 0~1
-    proj_s = max(0.0, min(1.0, (proj + 1) / 2))
-    ssim_s = max(0.0, min(1.0, ssim))
-
-    score = 100.0 * (
-        WEIGHTS["orb"] * orb_s + WEIGHTS["ssim"] * ssim_s +
-        WEIGHTS["hog"] * hog_s + WEIGHTS["hu"] * hu_s +
-        WEIGHTS["proj"] * proj_s
-    )
-
+    """量化比对两张已预处理图片，返回分项与综合相似度（0-100）。"""
+    from app.calib import to_similarity
+    raw = raw_pair(pa, pb)
+    sim = {k: to_similarity(k, v) for k, v in raw.items()}
+    score = 100.0 * sum(WEIGHTS[k] * sim[k] for k in WEIGHTS)
+    comps = {}
+    for k, label in COMPONENT_LABELS.items():
+        comps[k] = {
+            "raw": round(raw[k], 4),
+            "similarity": round(sim[k], 3),
+            "desc": f"{label} 原始 {raw[k]:.3f}（背景分位 {sim[k] * 100:.0f}%）",
+        }
     return {
         "score": round(score, 1),
-        "components": {
-            "orb_matches": {"raw": orb, "similarity": round(orb_s, 3),
-                            "desc": f"关键点 {orb['keypoints'][0]}/{orb['keypoints'][1]}，优质匹配 {orb['matches']}"},
-            "ssim": {"raw": round(ssim, 4), "similarity": round(ssim_s, 3),
-                     "desc": f"结构相似度 {ssim:.3f}"},
-            "gradient": {"raw": round(hog, 4), "similarity": round(hog_s, 3),
-                         "desc": f"笔画走势直方图相关 {hog:.3f}"},
-            "hu_moments": {"raw": round(hu, 6), "similarity": round(hu_s, 3),
-                           "desc": f"形状矩距离 {hu:.4f}"},
-            "projection": {"raw": round(proj, 4), "similarity": round(proj_s, 3),
-                           "desc": f"布局投影相关 {proj:.3f}"},
-        },
+        "components": comps,
         "ink": {"a": round(pa["ink"], 4), "b": round(pb["ink"], 4)},
     }
 
@@ -220,11 +438,12 @@ def compare_images(png_a: bytes, png_b: bytes) -> dict:
     return compare_prepared(prepare(png_a), prepare(png_b))
 
 
-def score_band(score: float) -> str:
-    """算法综合相似度 → 文字档位。
+def ink_ratio(bw: np.ndarray) -> float:
+    return float((bw > 0).mean())
 
-    按业务给定的分界：≈65 为基本符合、≈55 为稍有差异、≈35 为差异显著。
-    """
+
+def score_band(score: float) -> str:
+    """算法综合相似度 → 文字档位（业务分界 65/55/35，阈值校准见 docs）。"""
     if score >= 65:
         return "基本符合"
     if score >= 55:

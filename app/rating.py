@@ -32,11 +32,12 @@ MIN_SAMPLES = 1      # 出具评级所需的最少可用样本数（≥1 即评�
 SATURATION = 0.95    # 分项相似度达到该值视为饱和（近似常数）
 
 COMPONENTS = [
-    ("orb_matches", "ORB 关键点匹配", 0.30),
-    ("ssim", "SSIM 结构相似度", 0.25),
-    ("gradient", "梯度方向直方图", 0.20),
-    ("hu_moments", "Hu 不变矩", 0.15),
-    ("projection", "水平/垂直投影", 0.10),
+    ("char_struct", "单字形体/结构", 0.35),
+    ("stroke", "笔画宽度分布", 0.15),
+    ("block_hog", "分块运笔方向", 0.15),
+    ("texture_lbp", "灰度纹理", 0.10),
+    ("ssim", "全局结构 SSIM", 0.15),
+    ("orb_matches", "ORB 关键点匹配", 0.10),
 ]
 
 

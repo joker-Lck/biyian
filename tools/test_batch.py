@@ -35,10 +35,10 @@ for b in result["questioned"]:
     assert scores == sorted(scores, reverse=True), "pairs must be rank-sorted"
     by_label = {p["sample_label"]: p for p in b["top_pairs"]}
     cursive = by_label["草书样本.png"]
-    assert cursive["ai_review"] and cursive["ai_review"]["verdict"] == "不可识别", \
-        f"cursive should be auto-classified: {cursive['ai_review']}"
-    assert cursive["reviewable"] is False
-    assert "草书" in cursive["ai_review"]["reason"]
+    # v2.0 语义：字形不可 OCR（草书）不再一票否决，保留比对并附说明
+    assert cursive["ai_review"] is None, f"cursive should stay reviewable: {cursive['ai_review']}"
+    assert cursive["reviewable"] is True
+    assert "草书" in (cursive.get("legibility_note") or ""), cursive.get("legibility_note")
     for name, p in by_label.items():
         if name != "草书样本.png":
             assert p["ai_review"] is None and p["reviewable"] is True, name
@@ -52,10 +52,11 @@ report = build_report(result, {
     "samples_name": "s1.png 等 3 张",
     "scenario": "批量冒烟",
 })
-for marker in ["## 二、检材特征分析", "## 三、重点样本特征分析",
-               "## 四、算法量化比对（全量）", "档位分布：",
-               "## 五、特征比对分析", "## 六、比对结果参考",
-               "综合评级"]:
+for marker in ["## 二、检材与样本的审查", "## 四、笔迹特征分析",
+               "## 五、笔迹特征比对表与算法量化比对", "档位分布：",
+               "## 六、比较检验：符合点与差异点",
+               "**符合或相似的笔迹特征及其分布**",
+               "综合意见种类"]:
     assert marker in report, f"report missing: {marker}"
 print(f"report OK ({len(report)} chars)")
 print("ALL PASS")
