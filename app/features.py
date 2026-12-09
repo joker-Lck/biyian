@@ -22,7 +22,8 @@ except ImportError as err:  # pragma: no cover
 SIZE = 512
 CHAR_PX = 64
 
-# 分项权重（背景 CDF 归一化后的加权融合）
+# 分项权重（背景 CDF 归一化后的加权融合；deep_embed 为可选项，
+# 缺模型/缺 torch 时融合权重按其余可用项自动归一化）
 WEIGHTS = {
     "char_struct": 0.35,   # 单字形体/结构对齐度（替代饱和的 Hu/投影）
     "stroke": 0.15,        # 笔画宽度分布（笔痕/提按）
@@ -30,6 +31,7 @@ WEIGHTS = {
     "texture_lbp": 0.10,   # 灰度纹理（二值化会丢掉的书写质感）
     "ssim": 0.15,          # 配准后全局结构
     "orb_matches": 0.10,   # 局部关键点（双向 ratio 取均值）
+    "deep_embed": 0.15,    # 本地训练的深度风格嵌入（tools/train_embed.py，可选）
 }
 
 COMPONENT_LABELS = {
@@ -39,6 +41,7 @@ COMPONENT_LABELS = {
     "texture_lbp": "灰度纹理",
     "ssim": "全局结构 SSIM",
     "orb_matches": "ORB 关键点匹配",
+    "deep_embed": "深度风格嵌入",
 }
 
 
@@ -392,7 +395,14 @@ def raw_pair(pa: dict, pb: dict) -> dict:
     """对称 raw：双向单向值取均值（交换输入结果严格一致）。"""
     ab = _one_way(pa, pb)
     ba = _one_way(pb, pa)
-    return {k: 0.5 * (ab[k] + ba[k]) for k in ab}
+    out = {k: 0.5 * (ab[k] + ba[k]) for k in ab}
+    try:
+        from app import deep_embed
+        if deep_embed.available():
+            out["deep_embed"] = deep_embed.similarity(pa, pb)  # 余弦相似度天然对称
+    except Exception:  # noqa: BLE001
+        pass
+    return out
 
 
 # ---------------------------------------------------------------- 对外接口
@@ -418,9 +428,12 @@ def compare_prepared(pa: dict, pb: dict) -> dict:
     from app.calib import to_similarity
     raw = raw_pair(pa, pb)
     sim = {k: to_similarity(k, v) for k, v in raw.items()}
-    score = 100.0 * sum(WEIGHTS[k] * sim[k] for k in WEIGHTS)
+    w = {k: WEIGHTS[k] for k in raw}
+    wsum = sum(w.values()) or 1.0
+    score = 100.0 * sum(w[k] * sim[k] for k in raw) / wsum
     comps = {}
-    for k, label in COMPONENT_LABELS.items():
+    for k in raw:
+        label = COMPONENT_LABELS.get(k, k)
         comps[k] = {
             "raw": round(raw[k], 4),
             "similarity": round(sim[k], 3),
@@ -429,6 +442,7 @@ def compare_prepared(pa: dict, pb: dict) -> dict:
     return {
         "score": round(score, 1),
         "components": comps,
+        "weights": {k: round(w[k] / wsum, 3) for k in raw},
         "ink": {"a": round(pa["ink"], 4), "b": round(pb["ink"], 4)},
     }
 

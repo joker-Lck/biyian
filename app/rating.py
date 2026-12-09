@@ -38,6 +38,7 @@ COMPONENTS = [
     ("texture_lbp", "灰度纹理", 0.10),
     ("ssim", "全局结构 SSIM", 0.15),
     ("orb_matches", "ORB 关键点匹配", 0.10),
+    ("deep_embed", "深度风格嵌入", 0.15),   # 可选：无本地模型时缺席，权重自动归一化
 ]
 
 
@@ -59,18 +60,22 @@ def gate(n_usable: int) -> dict:
 
 
 def basis_rows(algo: dict) -> list[dict]:
-    """分项权重 / 相似度 / 加权贡献 / 是否饱和。"""
+    """分项权重 / 相似度 / 加权贡献 / 是否饱和。权重优先取算法输出的归一化权重。"""
     rows = []
     comps = (algo or {}).get("components") or {}
+    weights = (algo or {}).get("weights") or {}
     for key, name, weight in COMPONENTS:
+        if key not in comps:
+            continue
         c = comps.get(key) or {}
         sim = float(c.get("similarity") or 0.0)
+        w = float(weights.get(key, weight))
         rows.append({
             "key": key,
             "name": name,
-            "weight": weight,
+            "weight": round(w, 3),
             "similarity": round(sim, 3),
-            "contribution": round(weight * sim * 100, 1),
+            "contribution": round(w * sim * 100, 1),
             "saturated": sim >= SATURATION,
         })
     return rows

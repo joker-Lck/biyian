@@ -70,14 +70,14 @@ def main() -> None:
             png = to_png(render(f, seed=fi * 17 + seed))
             samples.append((f, features.prepare(png)))
 
-    values: dict[str, list[float]] = {k: [] for k in features.WEIGHTS}
+    values: dict[str, list[float]] = {}
     n_pairs = 0
     for (fa, pa), (fb, pb) in combinations(samples, 2):
         if fa == fb:
             continue  # 只收不同字体（≈异书写风格）配对
         raw = features.raw_pair(pa, pb)
         for k, v in raw.items():
-            values[k].append(float(v))
+            values.setdefault(k, []).append(float(v))
         n_pairs += 1
     print(f"背景配对 {n_pairs} 对")
 
