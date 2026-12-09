@@ -619,7 +619,7 @@ def build_report(result: dict, meta: dict | None = None) -> str:
                  "手描比对表不作为鉴定文书附件（6.1.4）")
     parts.append("")
     parts.append(f"> {ALGO_NOTE}\n")
-    parts.append("综合相似度按 70 / 55 / 35 分为四档，档位名即参考评级"
+    parts.append("综合相似度按 65 / 55 / 35 分为四档，档位名即参考评级"
                  "（基本符合 / 稍有差异 / 差异显著 / 差异明显）；"
                  "该评级为图像相似度参考，不代表鉴定意义上的特征符合度结论。\n")
     parts.append("全部检材×样本组合均已量化评分，按综合相似度降序排列如下"
