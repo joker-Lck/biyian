@@ -1,0 +1,9 @@
+# 笔鉴运行依赖（Python 3.10+，推荐 3.12 / 3.14）
+opencv-python-headless>=4.9
+numpy>=1.26
+Pillow>=10.0
+python-docx>=1.1
+pypdf>=4.0
+
+# 可选：安装后 SSIM 走 scikit-image，未安装时自动回退纯 NumPy 实现
+# scikit-image>=0.22

@@ -1,0 +1,26 @@
+# å¯†é’¥ä¸è¿è¡Œæ•°æ®ï¼ˆä¸å…¥åº“ï¼‰
+.env
+data/
+archive/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+
+# å‰ç«¯æ„å»ºä¾èµ–ï¼ˆdist å·²éšä»“åº“åˆ†å‘ï¼Œè¿è¡Œæ—¶æ— éœ€ Nodeï¼‰
+frontend/node_modules/
+
+# å·¥å…·ä¸ç¼–è¾‘å™¨
+.mimocode/
+.vscode/
+.idea/
+
+# ç³»ç»Ÿ
+Thumbs.db
+.DS_Store
+
+# ¹ú±êÎÄ±¾ÊÜ°æÈ¨±£»¤£¬²»Èë¿â£¨¹«¿ª¿â£©
+±ê×¼ÎÄ±¾/
