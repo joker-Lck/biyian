@@ -1,14 +1,19 @@
-"""本地深度风格嵌入训练：ResNet18 + batch-hard 三元组度量学习（RTX GPU 可跑）。
+"""本地深度风格嵌入训练：ResNet18 + ArcFace 度量学习（RTX GPU 可跑）。
 
 数据源（二选一）：
 1. --data-dir data/train_raw/<writer_id>/*.png：真实笔迹数据（每位书写人一个目录）；
 2. 未提供时用内置字体渲染合成包（字体≈书写风格代理，仅用于打通流程与回归，
    不能代表真实笔迹判别力——真实校准仍需同人/异人金标准集）。
 
-产出：data/models/embed_v1.pt（backbone+嵌入头）与评估（同风格/异风格配对 EER、AUC）。
-可选预训练权重从 download.pytorch.org 下载一次后缓存本地。
+训练技巧：
+- 输入走 features.prepare_gray 同管线（消除域漂移，训练/推理一致）；
+- prepare 结果按文件缓存（--cache-dir），大数据集只预处理一次；
+- P×K 采样保证 batch 内每位书写人 K 张；
+- ArcFace 分类损失（三元组 max-pos 在孤立汉字上会坍缩，见 2026-12 消融）。
 
-用法：python tools/train_embed.py [--data-dir DIR] [--epochs 10] [--out data/models/embed_v1.pt]
+产出：data/models/embed_v1.pt（backbone+嵌入头）与评估（留出书写人 EER、AUC）。
+
+用法：python tools/train_embed.py [--data-dir DIR] [--epochs 8] [--out data/models/embed_v1.pt]
 """
 from __future__ import annotations
 
@@ -25,7 +30,7 @@ import torch  # noqa: E402
 import torch.nn as nn  # noqa: E402
 import torch.nn.functional as F  # noqa: E402
 from PIL import Image, ImageDraw, ImageFont  # noqa: E402
-from torch.utils.data import DataLoader, Dataset  # noqa: E402
+from torch.utils.data import DataLoader, Dataset, Sampler  # noqa: E402
 from torchvision import models, transforms  # noqa: E402
 
 from app import features as feat  # noqa: E402
@@ -49,15 +54,51 @@ TF = transforms.Compose([
 ])
 
 
-def pil_to_model_input(img: Image.Image):
-    """与推理同管线：features.prepare（PCA 摆正 + letterbox 灰度）→ 224 张量。
+def pil_to_model_input(img: Image.Image, cache_key: str | None = None):
+    """与推理同管线：features.prepare_gray（PCA 摆正 + letterbox 灰度）→ 224 张量。
 
     训练/推理输入管线必须一致，否则域漂移会压扁嵌入判别力（实测 std 掉到 0.04）。
+    cache_key 给定时把 prepare_gray 结果落盘复用（大数据集只预处理一次）。
     """
+    if cache_key and Path(cache_key).exists():
+        return TF(Image.open(cache_key))
     buf = io.BytesIO()
     img.convert("RGB").save(buf, format="PNG")
-    gray = feat.prepare(buf.getvalue())["gray"]
-    return TF(Image.fromarray(gray))
+    gray = feat.prepare_gray(buf.getvalue())
+    out = Image.fromarray(gray)
+    if cache_key:
+        p = Path(cache_key)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        out.save(p)
+    return TF(out)
+
+
+class PKSampler(Sampler):
+    """P×K 采样：每个 batch 取 P 位书写人 × K 张，保证三元组有有效正/负样本。"""
+
+    def __init__(self, labels: list[int], p: int, k: int, n_batches: int, seed: int = 0):
+        self.by_label: dict[int, list[int]] = {}
+        for i, y in enumerate(labels):
+            self.by_label.setdefault(y, []).append(i)
+        self.classes = [y for y, idxs in self.by_label.items() if len(idxs) >= k]
+        if len(self.classes) < 2:
+            raise SystemExit(f"可采样书写人不足（{len(self.classes)}，需 ≥2 且每人 ≥{k} 张）")
+        self.p = min(p, len(self.classes))
+        self.k = k
+        self.n_batches = n_batches
+        self.rng = random.Random(seed)
+
+    def __iter__(self):
+        for _ in range(self.n_batches):
+            picked = self.rng.sample(self.classes, self.p)
+            batch = []
+            for y in picked:
+                batch.extend(self.rng.sample(self.by_label[y], self.k))
+            self.rng.shuffle(batch)
+            yield from batch
+
+    def __len__(self):
+        return self.n_batches * self.p * self.k
 
 
 # ---------------------------------------------------------------- 数据
@@ -73,23 +114,25 @@ def render_font(font_path: str, text: str, seed: int, size: int = 96) -> Image.I
         bbox = d.textbbox((0, 0), ch, font=font)
         x += (bbox[2] - bbox[0]) + 14 + float(rng.integers(-4, 5))
     img = img.rotate(float(rng.uniform(-5, 5)), resample=Image.Resampling.BICUBIC, fillcolor="white")
-    if rng.random() < 0.5:  # 笔画粗细扰动
+    if rng.random() < 0.5:
         img = img.resize((int(img.width * 0.92), int(img.height * 0.92)),
                          Image.Resampling.BICUBIC).resize(img.size, Image.Resampling.BICUBIC)
     return img
 
 
 class SynthWriterSet(Dataset):
-    """字体渲染合成包：每个字体=一位「书写人」，同字不同种子/文本/扰动=其样本。"""
+    """字体渲染合成包：每个字体=一位「书写人」。"""
 
     def __init__(self, fonts: list[str], per_writer: int, seed: int = 0):
         self.items: list[tuple[Image.Image, int]] = []
         rng = random.Random(seed)
         for wi, f in enumerate(fonts):
             for k in range(per_writer):
-                text = rng.choice(TEXTS)
-                img = render_font(f, text, seed=seed * 10000 + wi * 100 + k)
-                self.items.append((img, wi))
+                self.items.append((render_font(f, rng.choice(TEXTS), seed=seed * 10000 + wi * 100 + k), wi))
+
+    @property
+    def labels(self) -> list[int]:
+        return [y for _, y in self.items]
 
     def __len__(self) -> int:
         return len(self.items)
@@ -100,25 +143,37 @@ class SynthWriterSet(Dataset):
 
 
 class FolderWriterSet(Dataset):
-    """真实数据：data_dir/<writer_id>/*.png|jpg，目录名=书写人。"""
+    """真实数据：data_dir/<writer_id>/*.png|jpg。缓存键=书写人/文件名。"""
 
-    def __init__(self, data_dir: Path):
-        self.items: list[tuple[Path, int]] = []
+    def __init__(self, items: list[tuple[Path, int]], cache_dir: Path | None = None):
+        self.items = items
+        self.cache_dir = cache_dir
+
+    @classmethod
+    def from_dir(cls, data_dir: Path, cache_dir: Path | None = None) -> "FolderWriterSet":
+        items: list[tuple[Path, int]] = []
         writers = sorted(p for p in data_dir.iterdir() if p.is_dir())
-        self.writers = [p.name for p in writers]
         for wi, wd in enumerate(writers):
             for f in sorted(wd.iterdir()):
                 if f.suffix.lower() in (".png", ".jpg", ".jpeg", ".bmp", ".webp"):
-                    self.items.append((f, wi))
-        if not self.items:
+                    items.append((f, wi))
+        if not items:
             raise SystemExit(f"{data_dir} 下没有 <writer_id>/*.png 结构的数据")
+        return cls(items, cache_dir)
+
+    @property
+    def labels(self) -> list[int]:
+        return [y for _, y in self.items]
 
     def __len__(self) -> int:
         return len(self.items)
 
     def __getitem__(self, i: int):
         p, label = self.items[i]
-        return pil_to_model_input(Image.open(p).convert("RGB")), label
+        key = None
+        if self.cache_dir is not None:
+            key = str(self.cache_dir / f"w{label:04d}" / p.name.replace(p.suffix, ".png"))
+        return pil_to_model_input(Image.open(p).convert("RGB"), key), label
 
 
 # ---------------------------------------------------------------- 模型与损失
@@ -129,7 +184,7 @@ class StyleEmbed(nn.Module):
         weights = models.ResNet18_Weights.IMAGENET1K_V1 if pretrained else None
         self.backbone = models.resnet18(weights=weights)
         self.backbone.fc = nn.Linear(self.backbone.fc.in_features, dim)
-        for name, p in self.backbone.named_parameters():  # 冻结前两段
+        for name, p in self.backbone.named_parameters():
             if name.startswith(("conv1", "bn1", "layer1", "layer2")):
                 p.requires_grad_(False)
 
@@ -137,17 +192,26 @@ class StyleEmbed(nn.Module):
         return F.normalize(self.backbone(x), dim=1)
 
 
-def batch_hard_triplet(emb: torch.Tensor, labels: torch.Tensor, margin: float = 0.3) -> torch.Tensor:
-    d = torch.cdist(emb, emb, p=2)
-    n = emb.shape[0]
-    same = labels.unsqueeze(0) == labels.unsqueeze(1)
-    not_self = ~torch.eye(n, dtype=torch.bool, device=emb.device)
-    pos = d.masked_fill(~(same & not_self), float("-inf")).max(dim=1).values   # 最远正样本
-    neg = d.masked_fill(same, float("inf")).min(dim=1).values                  # 最近负样本
-    valid = torch.isfinite(pos) & torch.isfinite(neg)
-    if not valid.any():
-        return emb.sum() * 0.0
-    return F.relu(pos[valid] - neg[valid] + margin).mean()
+class ArcFace(nn.Module):
+    """角度间隔分类头（训练期用；推理只留嵌入）。
+
+    三元组 max-pos 损失在孤立汉字上会把全体嵌入压成一点（同类不同字像素差异过大），
+    ArcFace 的类间竞争结构天然抗坍缩：全同向量的 CE = log n，梯度会主动推开。
+    """
+
+    def __init__(self, dim: int, n_classes: int, s: float = 30.0, m: float = 0.15):
+        super().__init__()
+        self.s, self.m = s, m
+        self.W = nn.Parameter(torch.empty(dim, n_classes))
+        nn.init.xavier_uniform_(self.W)
+
+    def forward(self, emb: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
+        w = F.normalize(self.W, dim=0)
+        cos = (emb @ w).clamp(-1 + 1e-7, 1 - 1e-7)
+        theta = torch.acos(cos)
+        one_hot = F.one_hot(labels, cos.shape[1]).to(cos.dtype)
+        logits = cos * (1 - one_hot) + torch.cos(theta + self.m) * one_hot
+        return F.cross_entropy(self.s * logits, labels)
 
 
 @torch.no_grad()
@@ -178,7 +242,6 @@ def evaluate(model: StyleEmbed, ds: Dataset, device: str, n_pairs: int = 4000) -
     frr = np.array([(same_s < t).mean() for t in ths])
     eer = float(np.min(np.maximum(far, frr)))
     best = float(ths[int(np.argmin(np.maximum(far, frr)))])
-    # AUC（同类分数应更高）
     ranks = np.concatenate([same_s, diff_s])
     order = np.argsort(ranks)
     pos_ranks = np.where(order < len(same_s))[0]
@@ -192,8 +255,11 @@ def evaluate(model: StyleEmbed, ds: Dataset, device: str, n_pairs: int = 4000) -
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--data-dir", type=Path, default=None)
-    ap.add_argument("--epochs", type=int, default=10)
-    ap.add_argument("--batch", type=int, default=32)
+    ap.add_argument("--cache-dir", type=Path, default=Path("data/train_cache"))
+    ap.add_argument("--epochs", type=int, default=8)
+    ap.add_argument("--pk-p", type=int, default=16)
+    ap.add_argument("--pk-k", type=int, default=4)
+    ap.add_argument("--batches", type=int, default=200)
     ap.add_argument("--per-writer", type=int, default=40)
     ap.add_argument("--dim", type=int, default=128)
     ap.add_argument("--out", type=Path, default=Path("data/models/embed_v1.pt"))
@@ -206,17 +272,20 @@ def main() -> None:
         print(f"gpu={torch.cuda.get_device_name(0)}")
 
     if args.data_dir:
-        full = FolderWriterSet(args.data_dir)
-        print(f"真实数据：{len(full)} 张 / {len(full.writers)} 位书写人")
-        n_w = len(full.writers)
-        idx = list(range(len(full)))
-        random.Random(0).shuffle(idx)
-        cut = max(1, int(n_w * 0.75))
-        train_ids = set(range(cut))
-        train = [(full[i][0], full[i][1]) for i in idx if full[i][1] in train_ids]
-        test = [(full[i][0], full[i][1]) for i in idx if full[i][1] not in train_ids]
-        train_ds = _ListSet(train)
-        test_ds = _ListSet(test)
+        full = FolderWriterSet.from_dir(args.data_dir)
+        writers = sorted(set(full.labels))
+        random.Random(0).shuffle(writers)
+        cut = max(2, int(len(writers) * 0.75))
+        train_w = set(writers[:cut])
+        train_items = [it for it in full.items if it[1] in train_w]
+        test_items = [it for it in full.items if it[1] not in train_w]
+        # 训练标签重映射为 0..n-1（原始编号稀疏，ArcFace 类矩阵按连续编号）
+        remap = {w: i for i, w in enumerate(sorted(train_w))}
+        train_items = [(p, remap[y]) for p, y in train_items]
+        train_ds = FolderWriterSet(train_items, args.cache_dir / "train")
+        test_ds = FolderWriterSet(test_items, args.cache_dir / "test")
+        print(f"真实数据：{len(full)} 张 / {len(writers)} 位书写人 → "
+              f"训练 {len(train_w)} 人 {len(train_items)} 张，留出 {len(writers) - cut} 人 {len(test_items)} 张")
     else:
         fonts = [f for f in FONTS if Path(f).exists()]
         if len(fonts) < 6:
@@ -230,21 +299,32 @@ def main() -> None:
         test_ds = SynthWriterSet(test_fonts, max(12, args.per_writer // 2), seed=2)
 
     model = StyleEmbed(dim=args.dim, pretrained=not args.no_pretrained).to(device)
-    opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=1e-3)
-    loader = DataLoader(train_ds, batch_size=args.batch, shuffle=True, drop_last=True)
+    n_classes = len(set(train_ds.labels))
+    head = ArcFace(args.dim, n_classes).to(device)
+    opt = torch.optim.AdamW(
+        [p for p in model.parameters() if p.requires_grad] + list(head.parameters()), lr=1e-4)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.epochs, eta_min=1e-6)
+    # 训练期几何增强（归一化后的白底=1.0）；评估不加
+    aug = transforms.RandomAffine(degrees=3, translate=(0.05, 0.05),
+                                  scale=(0.95, 1.05), fill=1.0)
+    sampler = PKSampler(train_ds.labels, args.pk_p, args.pk_k, args.batches)
+    loader = DataLoader(train_ds, batch_size=args.pk_p * args.pk_k,
+                        sampler=sampler, num_workers=2, persistent_workers=True)
 
     for ep in range(1, args.epochs + 1):
         model.train()
         total, nb = 0.0, 0
         for x, y in loader:
-            x, y = x.to(device), y.to(device)
-            loss = batch_hard_triplet(model(x), y)
+            x, y = aug(x).to(device), y.to(device)
+            loss = head(model(x), y)
             opt.zero_grad()
             loss.backward()
             opt.step()
             total += float(loss.detach())
             nb += 1
-        print(f"epoch {ep:2d}/{args.epochs}  triplet loss {total / max(1, nb):.4f}")
+        sched.step()
+        print(f"epoch {ep:2d}/{args.epochs}  arcface loss {total / max(1, nb):.4f}"
+              f"  lr {sched.get_last_lr()[0]:.2e}")
 
     ev = evaluate(model, test_ds, device)
     print(f"评估（留出书写人）: EER={ev['eer']:.2%}  AUC={ev['auc']}  "
@@ -259,18 +339,6 @@ def main() -> None:
         "data": str(args.data_dir) if args.data_dir else "synthetic-fonts",
     }, args.out)
     print(f"已保存 {args.out}")
-
-
-class _ListSet(Dataset):
-    def __init__(self, items):
-        self.items = items
-
-    def __len__(self):
-        return len(self.items)
-
-    def __getitem__(self, i):
-        img, label = self.items[i]
-        return pil_to_model_input(img), label
 
 
 if __name__ == "__main__":

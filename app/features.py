@@ -407,6 +407,16 @@ def raw_pair(pa: dict, pb: dict) -> dict:
 
 # ---------------------------------------------------------------- 对外接口
 
+def prepare_gray(png_bytes: bytes) -> np.ndarray:
+    """轻量预处理：摆正 + letterbox 灰度（不含字块/纹理，供嵌入训练用）。"""
+    g = _to_gray(png_bytes)
+    bw = _binarize(g)
+    angle = _pca_angle(bw)
+    g = _rotate(g, angle, binary=False)
+    bw = _rotate(bw, angle, binary=True)
+    return _letterbox(g, _ink_bbox(bw), bg=255)
+
+
 def prepare(png_bytes: bytes) -> dict:
     """单图一次预处理（批量比对复用）：摆正 + letterbox + 字块 + 纹理特征。"""
     g = _to_gray(png_bytes)
