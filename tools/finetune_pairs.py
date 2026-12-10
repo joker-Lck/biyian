@@ -113,6 +113,7 @@ def main() -> None:
     ap.add_argument("--batches", type=int, default=200)
     ap.add_argument("--lr", type=float, default=3e-5)
     ap.add_argument("--lamb", type=float, default=0.5, help="ArcFace 权重")
+    ap.add_argument("--arch", choices=["resnet18", "resnet50"], default="resnet18")
     args = ap.parse_args()
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -123,7 +124,7 @@ def main() -> None:
     wids = sorted(by_writer)
     remap = {w: i for i, w in enumerate(wids)}
 
-    model = StyleEmbed(dim=128, pretrained=False).to(device)
+    model = StyleEmbed(dim=128, pretrained=False, arch=args.arch).to(device)
     ck = torch.load(args.init, map_location=device, weights_only=False)
     model.load_state_dict(ck["state_dict"])
     head = ArcFace(128, len(wids)).to(device)
@@ -177,6 +178,7 @@ def main() -> None:
               f"arcface {tot_ce / max(1, nb):.4f}  lr {sched.get_last_lr()[0]:.2e}")
         if ep % 5 == 0 or ep == args.epochs:
             torch.save({"state_dict": model.state_dict(), "dim": 128, "img_size": 224,
+                        "arch": args.arch,
                         "data": "pair-finetuned-composed:" + str(args.parquet_dir)}, args.out)
             print(f"  [checkpoint] 已保存 {args.out}")
 

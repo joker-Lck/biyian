@@ -41,7 +41,8 @@ def _load() -> dict:
     from tools.train_embed import StyleEmbed  # 复用训练侧模型定义
 
     ckpt = torch.load(model_path(), map_location="cpu", weights_only=False)
-    model = StyleEmbed(dim=int(ckpt.get("dim", 128)), pretrained=False)
+    model = StyleEmbed(dim=int(ckpt.get("dim", 128)), pretrained=False,
+                       arch=str(ckpt.get("arch", "resnet18")))
     model.load_state_dict(ckpt["state_dict"])
     device = "cuda" if torch.cuda.is_available() else "cpu"
     model = model.to(device).eval()

@@ -179,10 +179,14 @@ class FolderWriterSet(Dataset):
 # ---------------------------------------------------------------- 模型与损失
 
 class StyleEmbed(nn.Module):
-    def __init__(self, dim: int = 128, pretrained: bool = True):
+    def __init__(self, dim: int = 128, pretrained: bool = True, arch: str = "resnet18"):
         super().__init__()
-        weights = models.ResNet18_Weights.IMAGENET1K_V1 if pretrained else None
-        self.backbone = models.resnet18(weights=weights)
+        if arch == "resnet50":
+            weights = models.ResNet50_Weights.IMAGENET1K_V2 if pretrained else None
+            self.backbone = models.resnet50(weights=weights)
+        else:
+            weights = models.ResNet18_Weights.IMAGENET1K_V1 if pretrained else None
+            self.backbone = models.resnet18(weights=weights)
         self.backbone.fc = nn.Linear(self.backbone.fc.in_features, dim)
         for name, p in self.backbone.named_parameters():
             if name.startswith(("conv1", "bn1", "layer1", "layer2")):
@@ -262,6 +266,7 @@ def main() -> None:
     ap.add_argument("--batches", type=int, default=200)
     ap.add_argument("--per-writer", type=int, default=40)
     ap.add_argument("--dim", type=int, default=128)
+    ap.add_argument("--arch", choices=["resnet18", "resnet50"], default="resnet18")
     ap.add_argument("--out", type=Path, default=Path("data/models/embed_v1.pt"))
     ap.add_argument("--no-pretrained", action="store_true")
     args = ap.parse_args()
@@ -298,7 +303,7 @@ def main() -> None:
         train_ds = SynthWriterSet(train_fonts, args.per_writer, seed=1)
         test_ds = SynthWriterSet(test_fonts, max(12, args.per_writer // 2), seed=2)
 
-    model = StyleEmbed(dim=args.dim, pretrained=not args.no_pretrained).to(device)
+    model = StyleEmbed(dim=args.dim, pretrained=not args.no_pretrained, arch=args.arch).to(device)
     n_classes = len(set(train_ds.labels))
     head = ArcFace(args.dim, n_classes).to(device)
     opt = torch.optim.AdamW(
@@ -335,6 +340,7 @@ def main() -> None:
         "state_dict": model.state_dict(),
         "dim": args.dim,
         "img_size": IMG,
+        "arch": args.arch,
         "eval": ev,
         "data": str(args.data_dir) if args.data_dir else "synthetic-fonts",
     }, args.out)
