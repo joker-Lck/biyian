@@ -7,3 +7,7 @@ pypdf>=4.0
 
 # 可选：安装后 SSIM 走 scikit-image，未安装时自动回退纯 NumPy 实现
 # scikit-image>=0.22
+
+# 可选：拍摄弯曲页的去弯曲（page-dewarp，MIT，含 scipy/matplotlib 依赖）
+# 未安装时自动跳过去弯曲，去阴影与透视矫正不受影响
+# page-dewarp>=0.3
