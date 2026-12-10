@@ -243,13 +243,17 @@ def _ssim_gray(a: np.ndarray, b: np.ndarray) -> float:
 
 
 def _hog_vector(gray: np.ndarray, bins: int = 36) -> np.ndarray:
+    """梯度方向直方图（光照不变：相对阈值 + 幅值归一化）。"""
     gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
     gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
     mag, ang = cv2.cartToPolar(gx, gy, angleInDegrees=True)
-    sel = mag > 30
+    if mag.max() <= 1e-6:
+        return np.zeros(bins)
+    sel = mag > 0.15 * float(mag.max())  # 相对阈值：阴影下整体幅值变低仍可选中笔画
     if sel.sum() == 0:
         return np.zeros(bins)
-    h, _ = np.histogram(ang[sel] % 180.0, bins=bins, range=(0, 180), weights=mag[sel])
+    w = mag[sel] / (float(mag[sel].mean()) + 1e-6)  # 幅值归一化：消除对比度差异
+    h, _ = np.histogram(ang[sel] % 180.0, bins=bins, range=(0, 180), weights=w)
     s = h.sum()
     return h / s if s else h
 
@@ -379,17 +383,17 @@ def _char_struct(ba_boxes: list[dict], ba_masks: list[np.ndarray],
 def _ecc_align(ref_gray: np.ndarray, mov: dict) -> tuple[np.ndarray, np.ndarray, list[np.ndarray]]:
     """把 mov 的灰度/二值/字块对齐到 ref 坐标系。ECC 失败时原样返回。"""
     criteria = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 60, 1e-5)
-    warp = np.eye(2, 3, dtype=np.float32)
+    warp = np.eye(3, 3, dtype=np.float32)
     try:
         _, warp = cv2.findTransformECC(
             ref_gray.astype(np.float32) / 255.0, mov["gray"].astype(np.float32) / 255.0,
-            warp, cv2.MOTION_EUCLIDEAN, criteria, None, 5)
+            warp, cv2.MOTION_HOMOGRAPHY, criteria, None, 5)
     except Exception:  # noqa: BLE001
         return mov["gray"], mov["bw"], mov["char_masks"]
     h, w = ref_gray.shape
-    gray_a = cv2.warpAffine(mov["gray"], warp, (w, h), flags=cv2.INTER_LINEAR, borderValue=255)
-    bw_a = cv2.warpAffine(mov["bw"], warp, (w, h), flags=cv2.INTER_NEAREST, borderValue=0)
-    masks = [cv2.warpAffine(m.astype(np.uint8), warp, (w, h), flags=cv2.INTER_NEAREST) > 0
+    gray_a = cv2.warpPerspective(mov["gray"], warp, (w, h), flags=cv2.INTER_LINEAR, borderValue=255)
+    bw_a = cv2.warpPerspective(mov["bw"], warp, (w, h), flags=cv2.INTER_NEAREST, borderValue=0)
+    masks = [cv2.warpPerspective(m.astype(np.uint8), warp, (w, h), flags=cv2.INTER_NEAREST) > 0
              for m in mov["char_masks"]]
     return gray_a, bw_a, masks
 
@@ -428,8 +432,9 @@ def raw_pair(pa: dict, pb: dict) -> dict:
 # ---------------------------------------------------------------- 对外接口
 
 def prepare_gray(png_bytes: bytes) -> np.ndarray:
-    """轻量预处理：摆正 + letterbox 灰度（不含字块/纹理，供嵌入训练用）。"""
-    g = _to_gray(png_bytes)
+    """轻量预处理：拍摄矫正 + 摆正 + letterbox 灰度（不含字块/纹理，供嵌入训练用）。"""
+    from app.rectify import rectify
+    g = rectify(_to_gray(png_bytes))
     bw = _binarize(g)
     angle = _pca_angle(bw)
     g = _rotate(g, angle, binary=False)
@@ -438,8 +443,9 @@ def prepare_gray(png_bytes: bytes) -> np.ndarray:
 
 
 def prepare(png_bytes: bytes) -> dict:
-    """单图一次预处理（批量比对复用）：摆正 + letterbox + 字块 + 纹理特征。"""
-    g = _to_gray(png_bytes)
+    """单图一次预处理（批量比对复用）：拍摄矫正 + 摆正 + letterbox + 字块 + 纹理特征。"""
+    from app.rectify import rectify
+    g = rectify(_to_gray(png_bytes))
     bw = _binarize(g)
     angle = _pca_angle(bw)
     g = _rotate(g, angle, binary=False)
