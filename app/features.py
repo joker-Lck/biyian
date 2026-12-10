@@ -328,9 +328,26 @@ def _crop_resize(mask: np.ndarray, size: int) -> np.ndarray:
     return cv2.resize(m, (size, size), interpolation=cv2.INTER_AREA)
 
 
+def _char_width_hist(mask: np.ndarray) -> np.ndarray:
+    """单字笔画宽度直方图（笔痕/提按风格）。"""
+    m = (mask.astype(np.uint8)) * 255
+    core = cv2.erode(m, np.ones((3, 3), np.uint8)) > 0
+    dt = cv2.distanceTransform(m, cv2.DIST_L2, 3)
+    v = (dt[core] * 2)
+    if v.size < 10:
+        return np.zeros(12)
+    h, _ = np.histogram(v, bins=12, range=(0, 12))
+    s = h.sum()
+    return h.astype(np.float64) / s if s else h.astype(np.float64)
+
+
 def _char_struct(ba_boxes: list[dict], ba_masks: list[np.ndarray],
                  bb_boxes: list[dict], bb_masks: list[np.ndarray]) -> float:
-    """逐字形体（字径/字轴）+ 字内结构 SSIM，聚合 = 0.7 均值 + 0.3 最差 30%。"""
+    """逐字形体（字径/字轴）+ 字内结构 SSIM + 笔画宽度风格，聚合 = 0.7 均值 + 0.3 最差 30%。
+
+    SSIM 反映字形相似（同字天然高），笔画宽度分布反映运笔/笔痕风格——
+    「同字异人」的判别主要靠后者。
+    """
     pairs = _align_chars(ba_boxes, bb_boxes)
     if not pairs:
         return 0.0
@@ -346,7 +363,10 @@ def _char_struct(ba_boxes: list[dict], ba_masks: list[np.ndarray],
         ca = _crop_resize(ba_masks[i], CHAR_PX)
         cb = _crop_resize(bb_masks[j], CHAR_PX)
         ssim_s = max(0.0, _ssim_gray(ca, cb))
-        scores.append(0.3 * float(np.sqrt(ratio_w * ratio_h)) + 0.3 * axis_s + 0.4 * ssim_s)
+        wh = _hist_corr(_char_width_hist(ba_masks[i]), _char_width_hist(bb_masks[j]))
+        width_s = max(0.0, min(1.0, (wh + 1) / 2))
+        scores.append(0.25 * float(np.sqrt(ratio_w * ratio_h)) + 0.25 * axis_s
+                     + 0.35 * ssim_s + 0.15 * width_s)
     if not scores:
         return 0.0
     arr = np.array(scores)
