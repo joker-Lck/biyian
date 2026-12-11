@@ -1,0 +1,97 @@
+/* ============================================================
+   笔鉴设计令牌 · 检验工作台（文书级浅色主题）
+   受众：法院 / 司法鉴定机构的文书检验师
+   风格锚点：法定检验文书 × 现代检验工作台
+   品牌主色 官蓝 #1E4E8C · 纸面浅底 · 墨色正字 · 全部 ≥ WCAG AA
+   ============================================================ */
+:root {
+  /* ---- 色彩：表面（纸面文书） ---- */
+  --bg: #f2f3f5;
+  --bg-rail: #eaedf1;
+  --surface: #ffffff;
+  --surface-2: #f7f8fa;
+  --surface-inset: #f2f3f5;
+  --line: #dce0e6;
+  --line-strong: #c3c9d2;
+
+  /* ---- 色彩：文字（墨色） ---- */
+  --text: #1e242b;
+  --text-soft: #566070;
+  --text-faint: #636c78;
+
+  /* ---- 色彩：强调（唯一主色 · 官蓝） ---- */
+  --accent: #1e4e8c;
+  --accent-hover: #173e72;
+  --accent-soft: #e8eef7;
+  --accent-ink: #ffffff;
+  --accent-text: #1e4e8c;
+
+  /* ---- 色彩：语义（仅三色） ---- */
+  --green: #1c6b46;
+  --green-soft: #e6f2ec;
+  --amber: #8a5a0e;
+  --amber-soft: #f8f0e2;
+  --red: #b23a32;
+  --red-soft: #f8ecea;
+
+  /* ---- 字体 ---- */
+  --font-serif: "Noto Serif SC", "Source Han Serif SC", "Songti SC", SimSun,
+    serif;
+  --font-sans: "PingFang SC", "Microsoft YaHei", "Segoe UI", -apple-system,
+    system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Mono", Consolas, "SF Mono",
+    "Microsoft YaHei", monospace;
+
+  /* ---- 字号（检验文书紧凑级） ---- */
+  --fs-xs: 11px;
+  --fs-sm: 12px;
+  --fs-md: 13px;
+  --fs-lg: 15px;
+  --fs-xl: 19px;
+  --fs-2xl: 22px;
+  --fs-3xl: 28px;
+
+  --fw-normal: 400;
+  --fw-medium: 500;
+  --fw-semibold: 600;
+
+  --lh-tight: 1.25;
+  --lh-normal: 1.6;
+  --lh-loose: 1.8;
+
+  /* ---- 间距（4 基数 · 8pt 节奏） ---- */
+  --sp-1: 4px;
+  --sp-2: 8px;
+  --sp-3: 12px;
+  --sp-4: 16px;
+  --sp-5: 24px;
+  --sp-6: 32px;
+  --sp-7: 48px;
+
+  /* ---- 圆角 / 描边（文书感：小圆角） ---- */
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+  --radius-pill: 999px;
+  --bw: 1px;
+
+  /* ---- 层次：发丝线优先，阴影极轻 ---- */
+  --shadow-panel: 0 1px 2px rgba(30, 36, 43, 0.05);
+  --shadow-pop: 0 6px 20px rgba(30, 36, 43, 0.1);
+
+  /* ---- 尺寸 ---- */
+  --rail-w: 76px;
+  --sidebar-w: 300px;
+  --content-max: 1360px;
+  --tap-min: 32px;
+
+  /* ---- 动效 ---- */
+  --dur-fast: 120ms;
+  --dur-base: 180ms;
+  --ease: cubic-bezier(0.2, 0, 0.2, 1);
+
+  /* ---- 评分分档阈值（业务分界，对应 score_band） ---- */
+  --band-strong: 65; /* 基本符合 */
+  --band-mid: 55;    /* 稍有差异 */
+  --band-weak: 35;   /* 差异显著 / 差异明显 */
+}

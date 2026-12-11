@@ -1,0 +1,227 @@
+/* ============================================================
+   笔鉴基础层：重置 + 排版 + 少量全局原子类（btn / tag / input）
+   组件内部样式随组件存放，这里只放跨组件共享的基元
+   ============================================================ */
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+html {
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+}
+
+body {
+  font-family: var(--font-sans);
+  font-size: var(--fs-md);
+  line-height: var(--lh-normal);
+  color: var(--text);
+  background: var(--bg);
+  min-height: 100vh;
+}
+
+/* 页面级与面板级标题走宋体系（检验文书感） */
+h2 {
+  font-family: var(--font-serif);
+}
+
+img {
+  display: block;
+  max-width: 100%;
+}
+
+button {
+  font-family: inherit;
+  cursor: pointer;
+}
+
+input,
+textarea {
+  font-family: inherit;
+}
+
+/* 数字统一等宽、表格数字 */
+.num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums lining-nums;
+  letter-spacing: -0.01em;
+}
+
+/* ============ 按钮 ============ */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--sp-2);
+  min-height: var(--tap-min);
+  padding: 0 var(--sp-4);
+  border: var(--bw) solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  color: var(--text);
+  font-size: var(--fs-md);
+  transition: border-color var(--dur-fast) var(--ease),
+    background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+}
+.btn:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent-text);
+}
+.btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.btn.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+  font-weight: var(--fw-semibold);
+}
+.btn.primary:hover:not(:disabled) {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+  color: var(--accent-ink);
+}
+.btn.ghost {
+  background: transparent;
+}
+.btn.danger {
+  border-color: var(--red);
+  color: var(--red);
+}
+.btn.sm {
+  min-height: 26px;
+  padding: 0 var(--sp-3);
+  font-size: var(--fs-sm);
+}
+
+/* ============ 标签 / 色签 ============ */
+.tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 10px;
+  border-radius: var(--radius-pill);
+  font-size: var(--fs-xs);
+  line-height: 1.5;
+  white-space: nowrap;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+.tag.tone-green { background: var(--green-soft); color: var(--green); }
+.tag.tone-amber { background: var(--amber-soft); color: var(--amber); }
+.tag.tone-red { background: var(--red-soft); color: var(--red); }
+.tag.tone-plain {
+  background: var(--surface-inset);
+  color: var(--text-soft);
+  border: var(--bw) solid var(--line);
+}
+
+/* ============ 输入 ============ */
+.field {
+  margin: var(--sp-3) 0;
+}
+.field label {
+  display: block;
+  font-size: var(--fs-sm);
+  color: var(--text-soft);
+  margin-bottom: var(--sp-1);
+}
+.input {
+  width: 100%;
+  min-height: 36px;
+  padding: 6px var(--sp-3);
+  border: var(--bw) solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--surface-inset);
+  color: var(--text);
+  font-size: var(--fs-md);
+  outline: none;
+  transition: border-color var(--dur-fast) var(--ease);
+}
+.input:focus {
+  border-color: var(--accent);
+}
+.input::placeholder {
+  color: var(--text-faint);
+}
+
+/* ============ 报告正文（渲染 Markdown） ============ */
+.md-body {
+  font-size: var(--fs-md);
+  line-height: var(--lh-loose);
+}
+.md-body h3 {
+  font-family: var(--font-serif);
+  font-size: var(--fs-lg);
+  font-weight: var(--fw-semibold);
+  margin: var(--sp-5) 0 var(--sp-2);
+  padding-left: var(--sp-3);
+  border-left: 3px solid var(--accent);
+}
+.md-body p {
+  margin: var(--sp-2) 0;
+}
+.md-body ol,
+.md-body ul {
+  padding-left: 22px;
+  margin: var(--sp-2) 0;
+}
+.md-body li {
+  margin: var(--sp-1) 0;
+}
+.md-body blockquote {
+  border-left: 3px solid var(--line);
+  padding: var(--sp-1) var(--sp-3);
+  color: var(--text-soft);
+  margin: var(--sp-2) 0;
+  font-size: var(--fs-sm);
+}
+.md-body table {
+  border-collapse: collapse;
+  width: 100%;
+  margin: var(--sp-2) 0;
+  font-size: var(--fs-sm);
+}
+.md-body th {
+  background: var(--surface-inset);
+  font-weight: var(--fw-semibold);
+}
+.md-body td,
+.md-body th {
+  border: var(--bw) solid var(--line);
+  padding: 6px 10px;
+  text-align: left;
+}
+
+/* ============ 滚动条（细、贴合仪器风） ============ */
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--line-strong);
+  border-radius: var(--radius-pill);
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--text-faint);
+  background-clip: padding-box;
+  border: 2px solid transparent;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}
