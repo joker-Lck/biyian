@@ -57,18 +57,32 @@ def _load() -> dict:
 
 
 def embed(pa: dict) -> np.ndarray:
-    """prepared dict 的灰度图 → L2 归一化嵌入（缓存到 pa['_emb']）。"""
+    """prepared dict 的灰度图 → L2 归一化嵌入（缓存到 pa['_emb']）。
+
+    默认 TTA：输入两次轻扰动（平移 ±2px）+ 原图，三次嵌入取均值后归一，
+    降低单次前向对配准残差的敏感度；设 BIYIAN_EMBED_TTA=0 可关。
+    """
     if "_emb" in pa:
         return pa["_emb"]
     st = _load()
     torch = st["torch"]
     from PIL import Image
-    im = Image.fromarray(pa["gray"]).convert("RGB")
-    x = st["tf"](im).unsqueeze(0).to(st["device"])
-    with torch.no_grad():
-        v = st["model"](x)[0].cpu().numpy()
-    pa["_emb"] = v
-    return v
+    base = Image.fromarray(pa["gray"]).convert("RGB")
+    tta = os.environ.get("BIYIAN_EMBED_TTA", "1") != "0"
+    views = [base]
+    if tta:
+        # 轻量确定性 TTA：整数平移，不引入随机性（保证可复算）
+        views.append(Image.fromarray(np.roll(np.asarray(base), 2, axis=1)))
+        views.append(Image.fromarray(np.roll(np.asarray(base), -2, axis=1)))
+    vecs = []
+    for im in views:
+        x = st["tf"](im).unsqueeze(0).to(st["device"])
+        with torch.no_grad():
+            vecs.append(st["model"](x)[0].cpu().numpy())
+    v = np.mean(vecs, axis=0)
+    n = float(np.linalg.norm(v)) + 1e-9
+    pa["_emb"] = v / n
+    return pa["_emb"]
 
 
 def similarity(pa: dict, pb: dict) -> float:

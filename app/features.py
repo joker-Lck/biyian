@@ -54,9 +54,42 @@ def _to_gray(png_bytes: bytes) -> np.ndarray:
 
 
 def _binarize(gray: np.ndarray) -> np.ndarray:
-    """Otsu 二值化，笔迹为白底黑字 → 反转为前景=255。"""
+    """自适应二值化（Sauvola 优先，退化时 Otsu），前景=255。
+
+    Sauvola 按局部均值/方差定阈值，阴影、淡墨、光照渐变下比全局 Otsu 稳；
+    两图必须走同一参数，保证笔画宽度分布可比。
+    """
+    bw = _sauvola(gray)
+    if bw is not None:
+        return bw
     _, bw = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
     return bw
+
+
+def _sauvola(gray: np.ndarray, k: float = 0.2, r: float = 128.0,
+             window: int | None = None) -> np.ndarray | None:
+    """Sauvola 局部自适应二值化（笔迹=前景 255）。失败返回 None。"""
+    g = gray.astype(np.float32)
+    h, w = g.shape
+    win = window or max(15, (min(h, w) // 20) | 1)
+    if win % 2 == 0:
+        win += 1
+    if win < 7:
+        return None
+    try:
+        mean = cv2.boxFilter(g, ddepth=-1, ksize=(win, win), normalize=True,
+                             borderType=cv2.BORDER_REFLECT)
+        sqmean = cv2.boxFilter(g * g, ddepth=-1, ksize=(win, win), normalize=True,
+                               borderType=cv2.BORDER_REFLECT)
+        std = np.sqrt(np.maximum(sqmean - mean * mean, 0.0))
+        thresh = mean * (1.0 + k * (std / r - 1.0))
+        # 白底黑字：灰度低于阈值为墨迹 → 反转为前景
+        bw = np.where(g < thresh, 255, 0).astype(np.uint8)
+        if (bw > 0).mean() < 1e-4 or (bw > 0).mean() > 0.6:
+            return None  # 参数失配，回退 Otsu
+        return bw
+    except Exception:  # noqa: BLE001
+        return None
 
 
 # ---------------------------------------------------------------- 归一化
@@ -443,9 +476,15 @@ def prepare_gray(png_bytes: bytes) -> np.ndarray:
 
 
 def prepare(png_bytes: bytes) -> dict:
-    """单图一次预处理（批量比对复用）：拍摄矫正 + 摆正 + letterbox + 字块 + 纹理特征。"""
-    from app.rectify import rectify
-    g = rectify(_to_gray(png_bytes))
+    """单图一次预处理（批量比对复用）：拍摄矫正 + 摆正 + letterbox + 字块 + 质量指标。
+
+    若输入字节带 EXIF（JPEG 直传），按机型粗档做镜头径向粗校正；
+    经 imgprep 归一化的 PNG 无 EXIF 时跳过（上游已在元数据中记录机型）。
+    """
+    from app.rectify import rectify, read_exif_model
+    raw = _to_gray(png_bytes)
+    exif = read_exif_model(png_bytes)
+    g = rectify(raw, exif=exif or None)
     bw = _binarize(g)
     angle = _pca_angle(bw)
     g = _rotate(g, angle, binary=False)
@@ -456,17 +495,54 @@ def prepare(png_bytes: bytes) -> dict:
     masks = _char_masks(bw_l)
     return {"gray": gray, "bw": bw_l,
             "char_masks": masks, "char_boxes": _char_boxes(masks),
-            "ink": ink_ratio(bw_l)}
+            "ink": ink_ratio(bw_l),
+            "quality": assess_quality(raw, gray, bw_l),
+            "angle": round(float(angle), 2),
+            "device": exif.get("device_model") or ""}
+
+
+def assess_quality(raw: np.ndarray, gray: np.ndarray, bw: np.ndarray) -> dict:
+    """采集质量门控指标：清晰度、墨迹占比、有效字块数。
+
+    清晰度 = 墨迹邻域梯度能量（对平滑字体渲染/淡墨更公平，不用全局 Laplacian
+    ——后者会把干净的抗锯齿字误判为模糊）。低质图不直接否决，由评级层降置信。
+    """
+    # 墨迹膨胀带上的梯度幅值均值（笔画边缘能量）
+    mask = cv2.dilate((bw > 0).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+    gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+    mag = cv2.magnitude(gx, gy)
+    edge_energy = float(mag[mask].mean()) if mask.any() else 0.0
+    ink = ink_ratio(bw)
+    n_chars = len(_char_masks(bw)) if bw is not None else 0
+    # 经验阈值（512 letterbox、墨迹边缘梯度）：真实拍照约 15–60，模糊 <6
+    if edge_energy >= 12.0:
+        sharp = "清晰"
+    elif edge_energy >= 5.0:
+        sharp = "一般"
+    else:
+        sharp = "模糊"
+    usable = sharp != "模糊" and ink >= 0.002
+    return {
+        "sharpness": round(edge_energy, 1),
+        "sharp_level": sharp,
+        "ink_ratio": round(ink, 4),
+        "n_chars": n_chars,
+        "usable": usable,
+        "note": "" if usable else "图像模糊或墨迹过少，比对结果可靠性下降",
+    }
 
 
 def compare_prepared(pa: dict, pb: dict) -> dict:
-    """量化比对两张已预处理图片，返回分项与综合相似度（0-100）。"""
+    """量化比对两张已预处理图片，返回分项与综合相似度（0-100）。
+
+    融合优先走 app.fusion（学习化权重 + Platt 概率）；无 fusion 模型时
+    退回本模块 WEIGHTS 加权。score 始终为 0-100，decision 供评级层拒识。
+    """
     from app.calib import to_similarity
+    from app.fusion import fuse
     raw = raw_pair(pa, pb)
     sim = {k: to_similarity(k, v) for k, v in raw.items()}
-    w = {k: WEIGHTS[k] for k in raw}
-    wsum = sum(w.values()) or 1.0
-    score = 100.0 * sum(w[k] * sim[k] for k in raw) / wsum
     comps = {}
     for k in raw:
         label = COMPONENT_LABELS.get(k, k)
@@ -475,11 +551,21 @@ def compare_prepared(pa: dict, pb: dict) -> dict:
             "similarity": round(sim[k], 3),
             "desc": f"{label} 原始 {raw[k]:.3f}（背景分位 {sim[k] * 100:.0f}%）",
         }
+    fused = fuse(comps, WEIGHTS)
+    w = {k: WEIGHTS[k] for k in raw}
+    wsum = sum(w.values()) or 1.0
     return {
-        "score": round(score, 1),
+        "score": float(fused["score"]),
         "components": comps,
         "weights": {k: round(w[k] / wsum, 3) for k in raw},
         "ink": {"a": round(pa["ink"], 4), "b": round(pb["ink"], 4)},
+        "fusion": fused,
+        "decision": fused.get("decision", "uncertain"),
+        "probability": fused.get("probability"),
+        "quality": {
+            "a": pa.get("quality") or {},
+            "b": pb.get("quality") or {},
+        },
     }
 
 
@@ -493,11 +579,19 @@ def ink_ratio(bw: np.ndarray) -> float:
 
 
 def score_band(score: float) -> str:
-    """算法综合相似度 → 文字档位（业务分界 65/55/35，阈值校准见 docs）。"""
-    if score >= 65:
-        return "基本符合"
-    if score >= 55:
-        return "稍有差异"
-    if score >= 35:
-        return "差异显著"
-    return "差异明显"
+    """算法综合相似度 → 文字档位（阈值见 app.thresholds，可由校准脚本覆盖）。"""
+    from app.thresholds import band_of
+    return band_of(score)
+
+
+def score_decision(score: float) -> dict:
+    """综合相似度 → 档位 + 双阈值决策 + 是否边界存疑（供评级/报告）。"""
+    from app.thresholds import band_of, decision_of, is_uncertain, bands
+    t0, t1, t2 = bands()
+    return {
+        "score": round(float(score), 1),
+        "band": band_of(score),
+        "decision": decision_of(score),
+        "uncertain": is_uncertain(score),
+        "bands": {"basic": t0, "slight": t1, "significant": t2},
+    }

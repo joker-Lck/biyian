@@ -1,25 +1,108 @@
 """拍摄畸变矫正：把相机拍的手写件变回「扫描件」形态。
 
-三级流水线（便宜检查先行，重型矫正只在需要时启用）：
+四级流水线（便宜检查先行，重型矫正只在需要时启用）：
+0. 镜头径向畸变粗校正 —— 按 EXIF 机型/焦距粗分档（主摄/广角/微距/扫描），
+   套统一 k1/k2 先验做 undistort；未知设备跳过。不做逐机型棋盘格标定；
 1. 去阴影/光照拉平 —— 算法改编自 jiangnanboy/Doc-Image-Tool（MIT）的
    DocShadowRemoval：最大值滤波取局部背景 + Otsu 全局背景 + 比值重光照；
 2. 页面透视矫正 —— 检测纸面四边形（纸边可见的拍歪场景）→ 透视变换回矩形；
    检测不到可信四边形时跳过；
-3. 页面去弯曲 —— 仅当行质心检测到纸面弯曲时，走 page-dewarp
-   （mzucker/page_dewarp 的 Py3 库化版，MIT，pip 包名 page-dewarp）；
-   该路径较慢（scipy 曲面拟合），默认只对弯曲页启用。
-
-镜头径向畸变（桶形/枕形）需要相机标定参数，不在本模块范围。
+3. 页面去弯曲（检测到行质心呈弧时启用），按可用性降级：
+   a) UVDoc 深度去弯曲（app.uvdoc_dewarp，预训练权重 data/models/uvdoc_best_model.pkl）
+   b) page-dewarp（mzucker/page_dewarp 的 Py3 库化版，MIT，pip 包名 page-dewarp）
+   c) dewarp_rows 行质心曲线水平展开（零权重兜底）
 """
 from __future__ import annotations
 
 import contextlib
 import io
+import re
 import tempfile
 from pathlib import Path
 
 import cv2
 import numpy as np
+
+# ---------------------------------------------------------------- 镜头径向畸变（粗档先验）
+
+# 粗档径向先验 (k1, k2)：来自常见手机主摄/广角/微距的经验量级，非精标定。
+# 扫描仪/平板正交投影 → 跳过。同档设备共用一套，避免机型碎片化。
+_DEVICE_RADIAL = {
+    "scan": None,
+    "phone_main": (-0.08, 0.01),
+    "phone_wide": (-0.18, 0.05),
+    "phone_macro": (-0.12, 0.03),
+    "unknown": None,
+}
+
+_WIDE_FOCAL_MM = 2.6   # 等效焦距低于此（35mm 约 20mm 以下）判广角
+_MACRO_HINT = re.compile(r"macro|微距|ultra\s*wide|超广角|wide", re.I)
+
+
+def read_exif_model(data: bytes) -> dict:
+    """从 JPEG/HEIC 等原始字节读 EXIF 机型与焦距（读不到返回空 dict）。"""
+    out: dict = {}
+    try:
+        from PIL import Image, ExifTags
+        im = Image.open(io.BytesIO(data))
+        raw = getattr(im, "getexif", lambda: None)()
+        if not raw:
+            return out
+        tags = {v: k for k, v in ExifTags.TAGS.items()}
+        model = raw.get(tags.get("Model", 272)) or ""
+        make = raw.get(tags.get("Make", 271)) or ""
+        focal = raw.get(tags.get("FocalLength", 37355))
+        if model:
+            out["device_model"] = str(model)
+        if make:
+            out["device_make"] = str(make)
+        try:
+            if focal is not None:
+                if isinstance(focal, (tuple, list)) and len(focal) == 2:
+                    out["focal_mm"] = float(focal[0]) / max(1.0, float(focal[1]))
+                else:
+                    out["focal_mm"] = float(focal)
+        except (TypeError, ValueError):
+            pass
+    except Exception:  # noqa: BLE001
+        pass
+    return out
+
+
+def device_bucket(exif: dict) -> str:
+    """EXIF → 粗档：scan / phone_main / phone_wide / phone_macro / unknown。"""
+    model = (exif.get("device_model") or "") + " " + (exif.get("device_make") or "")
+    focal = exif.get("focal_mm")
+    if not model.strip() and focal is None:
+        return "unknown"
+    if re.search(r"scan|flatbed|复印|扫描", model, re.I):
+        return "scan"
+    if _MACRO_HINT.search(model):
+        return "phone_macro"
+    if focal is not None and float(focal) < _WIDE_FOCAL_MM:
+        return "phone_wide"
+    if model.strip():
+        return "phone_main"
+    return "unknown"
+
+
+def undistort_radial(gray: np.ndarray, bucket: str) -> np.ndarray:
+    """按粗档 k1/k2 先验做径向 undistort；无先验或失败时原样返回。"""
+    prior = _DEVICE_RADIAL.get(bucket)
+    if not prior:
+        return gray
+    k1, k2 = prior
+    h, w = gray.shape
+    fx = fy = 0.9 * max(h, w)
+    cx, cy = w / 2.0, h / 2.0
+    K = np.array([[fx, 0, cx], [0, fy, cy], [0, 0, 1]], dtype=np.float64)
+    dist = np.array([k1, k2, 0.0, 0.0, 0.0], dtype=np.float64)
+    try:
+        out = cv2.undistort(gray, K, dist, None, K)
+        return out if out is not None else gray
+    except Exception:  # noqa: BLE001
+        return gray
+
 
 # ---------------------------------------------------------------- 去阴影
 
@@ -144,16 +227,105 @@ def dewarp_page(gray: np.ndarray) -> np.ndarray | None:
     return out if out is not None else None
 
 
+def dewarp_rows(gray: np.ndarray) -> np.ndarray | None:
+    """无权重页弯曲降级：按文本行质心拟合平滑曲线，做水平位移展开。
+
+    只处理「书脊卷曲/页面中缝」这类**行整体水平漂移**型弯曲（行质心连线呈弧）；
+    不能替代 page-dewarp 的三维曲面，但零依赖、确定性、毫秒级，
+    在 page_dewarp 不可用或失败时兜底。检测不到足够行曲线时返回 None。
+    """
+    bw = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)[1]
+    ys, xs = np.where(bw > 0)
+    if len(xs) < 500:
+        return None
+    h, w = gray.shape
+    # 按行投影找文本行带
+    row_proj = (bw > 0).sum(axis=1).astype(np.float64)
+    if row_proj.max() <= 0:
+        return None
+    thr = 0.12 * float(row_proj.max())
+    bands = []
+    in_band = False
+    y0 = 0
+    for y in range(h):
+        if row_proj[y] > thr and not in_band:
+            in_band, y0 = True, y
+        elif row_proj[y] <= thr and in_band:
+            in_band = False
+            if y - y0 >= 6:
+                bands.append((y0, y))
+    if in_band and h - y0 >= 6:
+        bands.append((y0, h))
+    if len(bands) < 3:
+        return None
+    # 每行质心 x
+    yc, xc = [], []
+    for y0, y1 in bands:
+        seg = bw[y0:y1]
+        yy, xx = np.where(seg > 0)
+        if len(xx) < 40:
+            continue
+        yc.append(0.5 * (y0 + y1))
+        xc.append(float(xx.mean()))
+    if len(yc) < 3:
+        return None
+    y_arr = np.asarray(yc, dtype=np.float64)
+    x_arr = np.asarray(xc, dtype=np.float64)
+    # 一次 vs 二次拟合残差：二次显著更好才说明有弯曲
+    c1 = np.polyfit(y_arr, x_arr, 1)
+    c2 = np.polyfit(y_arr, x_arr, 2)
+    r1 = float(np.abs(x_arr - np.polyval(c1, y_arr)).mean())
+    r2 = float(np.abs(x_arr - np.polyval(c2, y_arr)).mean())
+    if not (r1 - r2 > 2.0 and r1 > 2.5):
+        return None
+    # 以中位行曲线为参考，逐行水平补偿
+    ref = float(np.polyval(c2, y_arr.mean()))
+    map_x = np.zeros((h, w), dtype=np.float32)
+    map_y = np.zeros((h, w), dtype=np.float32)
+    ys_grid = np.arange(h, dtype=np.float32)
+    shift = np.polyval(c2, ys_grid) - ref  # (h,)
+    for y in range(h):
+        map_x[y, :] = np.arange(w, dtype=np.float32) + float(shift[y])
+        map_y[y, :] = float(y)
+    out = cv2.remap(gray, map_x, map_y, cv2.INTER_LINEAR,
+                    borderMode=cv2.BORDER_REPLICATE)
+    return out
+
+
 # ---------------------------------------------------------------- 总入口
 
-def rectify(gray: np.ndarray, min_quad_conf: float = 0.35) -> np.ndarray:
-    """拍摄矫正总入口：去阴影 → 透视矫正（纸边）或去弯曲（卷曲页）。"""
+def rectify(gray: np.ndarray, min_quad_conf: float = 0.35,
+            exif: dict | None = None) -> np.ndarray:
+    """拍摄矫正总入口：径向粗校正 → 去阴影 → 透视矫正（纸边）或去弯曲（卷曲页）。
+
+    exif 提供机型/焦距时按粗档做径向 undistort；省略则跳过（扫描件/无元数据）。
+    弯曲页：优先 page-dewarp（三维曲面，需 pip install page-dewarp），
+    不可用/失败时退到 dewarp_rows（行质心曲线水平展开，零权重）。
+    """
+    if exif:
+        gray = undistort_radial(gray, device_bucket(exif))
     out = remove_shadow(gray)
     quad, conf = detect_page_quad(out)
     if quad is not None and conf >= min_quad_conf:
         return _warp_to_rect(out, quad)
     if _is_curved_page(out):
+        # 1) 深度去弯曲（预训练权重，按可用性择优）
+        for mod_name in ("uvdoc_dewarp", "docgeonet_dewarp", "doctr_dewarp",
+                         "docres_dewarp"):
+            try:
+                mod = __import__(f"app.{mod_name}", fromlist=["*"])
+                if mod.available():
+                    dewarped = mod.dewarp(out)
+                    if dewarped is not None:
+                        return dewarped
+            except Exception:  # noqa: BLE001
+                continue
+        # 2) page-dewarp（三次曲面，pip 可选）
         dewarped = dewarp_page(out)
         if dewarped is not None:
             return dewarped
+        # 3) 行质心曲线水平展开（零权重兜底）
+        rows = dewarp_rows(out)
+        if rows is not None:
+            return rows
     return out

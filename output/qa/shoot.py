@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """设计走查采集脚本：截图 + DOM 数值审计（间距/字号/对比度/溢出）。"""
 import json
 import time
@@ -71,16 +71,26 @@ def main():
         page.wait_for_selector("text=已选样本", timeout=10000)
         page.screenshot(path=str(OUT / "02-hand-filled.png"), full_page=True)
         page.click("text=开始比对分析")
-        page.wait_for_selector("text=比对结果", timeout=300000)
+        page.wait_for_selector("text=比对结论", timeout=300000)
         page.wait_for_timeout(800)
         page.screenshot(path=str(OUT / "03-hand-result.png"), full_page=True)
         report["result_dark"] = audit(page)
+
+        # 复审 / 报告独立视图（步骤条 4/5）
+        page.click(".stepper li:has-text('人工复审')")
+        page.wait_for_timeout(400)
+        page.screenshot(path=str(OUT / "04-review.png"), full_page=True)
+        report["review"] = audit(page)
+        page.click(".stepper li:has-text('分析报告')")
+        page.wait_for_timeout(400)
+        page.screenshot(path=str(OUT / "05-report.png"), full_page=True)
+        report["report"] = audit(page)
 
         # 电子签名页
         page.click(".rail-item:has-text('电子签名')")
         page.wait_for_selector("text=可信时间戳", timeout=5000)
         page.wait_for_timeout(500)
-        page.screenshot(path=str(OUT / "05-esign.png"), full_page=True)
+        page.screenshot(path=str(OUT / "06-esign.png"), full_page=True)
         report["esign_dark"] = audit(page)
 
         report["console_errors"] = errors[:10]

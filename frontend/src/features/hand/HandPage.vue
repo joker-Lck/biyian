@@ -14,7 +14,12 @@
     </header>
 
     <ol class="stepper">
-      <li v-for="(s, i) in steps" :key="s" :class="stepClass(i)">
+      <li
+        v-for="(s, i) in steps"
+        :key="s"
+        :class="[stepClass(i), { jumpable: stepJumpable(i) }]"
+        @click="stepJumpable(i) && gotoStep(i)"
+      >
         <i class="dot" />{{ s }}
       </li>
     </ol>
@@ -26,51 +31,59 @@
 
     <div class="layout">
       <main>
-        <PanelCard step="01" title="上传材料">
-          <div class="grid2">
-            <div>
-              <div class="field"><label>检材（有争议的笔迹/签名）</label></div>
-              <DropTray
-                title="点击或拖入检材图片"
-                hint="jpg/png/bmp/webp · 最多 5 张"
-                @pick="(fs) => addFiles(fs, 'q')"
-              />
-              <ThumbGrid :items="questioned" @remove="(i) => questioned.splice(i, 1)" />
+        <!-- ========== 视图 1：上传材料 ========== -->
+        <template v-if="view === 'upload'">
+          <HelpNote v-if="result" tone="info">
+            当前已有一份分析结果。
+            <button class="btn sm" @click="view = 'analysis'">返回查看结果</button>
+          </HelpNote>
+          <PanelCard step="01" title="上传材料">
+            <div class="grid2">
+              <div>
+                <div class="field"><label>检材（有争议的笔迹/签名）</label></div>
+                <DropTray
+                  title="点击或拖入检材图片"
+                  hint="jpg/png/bmp/webp · 最多 5 张"
+                  @pick="(fs) => addFiles(fs, 'q')"
+                />
+                <ThumbGrid :items="questioned" @remove="(i) => questioned.splice(i, 1)" />
+              </div>
+              <div>
+                <div class="field"><label>样本（声称书写人的已知笔迹）</label></div>
+                <DropTray
+                  title="点击或拖入样本图片"
+                  hint="建议同期、同工具、自然书写 · 最多 500 张"
+                  @pick="(fs) => addFiles(fs, 's')"
+                />
+                <ThumbGrid
+                  :items="samples"
+                  :count-label="samples.length ? `已选样本 ${samples.length} 张` : ''"
+                  @remove="(i) => samples.splice(i, 1)"
+                />
+              </div>
             </div>
-            <div>
-              <div class="field"><label>样本（声称书写人的已知笔迹）</label></div>
-              <DropTray
-                title="点击或拖入样本图片"
-                hint="建议同期、同工具、自然书写 · 最多 500 张"
-                @pick="(fs) => addFiles(fs, 's')"
-              />
-              <ThumbGrid
-                :items="samples"
-                :count-label="samples.length ? `已选样本 ${samples.length} 张` : ''"
-                @remove="(i) => samples.splice(i, 1)"
+            <div class="field">
+              <label>场景说明（选填）</label>
+              <input
+                v-model="scenario"
+                class="input"
+                placeholder="如：借条签名争议 / 遗嘱笔迹争议 —— 有助于报告生成更贴合场景的建议"
               />
             </div>
-          </div>
-          <div class="field">
-            <label>场景说明（选填）</label>
-            <input
-              v-model="scenario"
-              class="input"
-              placeholder="如：借条签名争议 / 遗嘱笔迹争议 —— 有助于报告生成更贴合场景的建议"
-            />
-          </div>
-          <div class="actions">
-            <button class="btn primary" :disabled="!canRun || busy" @click="runCompare">
-              <span v-if="busy" class="spinner" />
-              {{ busy ? '分析中…（约 2–5 分钟，请勿关闭页面）' : '开始比对分析' }}
-            </button>
-            <button class="btn" :disabled="busy" @click="loadDemo">一键体验（演示样例）</button>
-          </div>
-          <ProgressLog :lines="logs" />
-        </PanelCard>
+            <div class="actions">
+              <button class="btn primary" :disabled="!canRun || busy" @click="runCompare">
+                <span v-if="busy" class="spinner" />
+                {{ busy ? '分析中…（约 2–5 分钟，请勿关闭页面）' : '开始比对分析' }}
+              </button>
+              <button class="btn" :disabled="busy" @click="loadDemo">一键体验（演示样例）</button>
+            </div>
+            <ProgressLog :lines="logs" />
+          </PanelCard>
+        </template>
 
-        <template v-if="result">
-          <PanelCard step="03" title="比对结果" tag="算法相似度参考">
+        <!-- ========== 视图 3：特征分析（结论先行） ========== -->
+        <template v-else-if="view === 'analysis' && result">
+          <PanelCard step="03" title="比对结论" tag="结论先行">
             <HelpNote v-if="result.llm_mode === 'mock'" tone="warn">
               <b>离线演示模式：</b>未接入真实视觉模型，下方文字分析为固定演示文本，
               不代表真实分析结论；仅算法量化刻度尺为真实计算结果。
@@ -102,21 +115,26 @@
               />
             </div>
             <p class="suggestion">{{ result.suggestion }}</p>
+          </PanelCard>
 
-            <div v-for="(q, qi) in result.questioned || []" :key="qi" class="q-block">
-              <div class="q-head">
-                <b>检材 {{ q.label }}</b>
-                <StatusPill :tone="gateOf(result) ? 'plain' : ratingTone(q.rating)">
-                  {{ gateOf(result) ? '未出具评级' : `${q.rating} · ${q.confidence}` }}
-                </StatusPill>
-                <StatusPill tone="plain">样本 {{ (q.algo_rank || []).length }} 张</StatusPill>
-                <StatusPill v-if="invalidCount(q)" tone="red">
-                  筛查无效 {{ invalidCount(q) }} 张（已剔除）
-                </StatusPill>
-                <StatusPill v-if="agreeText(q)" tone="plain">{{ agreeText(q) }}</StatusPill>
-              </div>
-              <p class="suggestion">{{ q.suggestion }}</p>
+          <!-- 每份检材：一次只展开一对 Top 组合 -->
+          <PanelCard
+            v-for="(q, qi) in result.questioned || []"
+            :key="qi"
+            :title="`检材 ${q.label}`"
+            :tag="gateOf(result) ? '未出具评级' : `${q.rating} · ${q.confidence}`"
+          >
+            <div class="q-head">
+              <StatusPill tone="plain">样本 {{ (q.algo_rank || []).length }} 张</StatusPill>
+              <StatusPill v-if="invalidCount(q)" tone="red">
+                筛查无效 {{ invalidCount(q) }} 张（已剔除）
+              </StatusPill>
+              <StatusPill v-if="agreeText(q)" tone="plain">{{ agreeText(q) }}</StatusPill>
+            </div>
+            <p class="suggestion">{{ q.suggestion }}</p>
 
+            <details class="fold">
+              <summary>书写状态与环境提示（推测性，详见报告对应章节）</summary>
               <div v-if="q.extras" class="extras">
                 <div class="ex-line">
                   <b>书写状态判定：</b>{{ ((q.extras.state || {}).judgment || {}).verdict || '—' }}
@@ -130,26 +148,47 @@
                 <div class="ex-line">
                   <b>书写环境提示：</b>{{ (q.extras.environment || {}).summary }}
                 </div>
-                <div class="ex-note">以上为推测性特征提示，详见完整报告相关章节。</div>
               </div>
+              <div v-else class="ex-note">本次无书写状态与环境提示。</div>
+            </details>
 
-              <div v-for="(p, i) in q.top_pairs || []" :key="i" class="pair">
-                <div class="pair-head">
-                  <b class="num">Top{{ i + 1 }}</b>
-                  <b>{{ p.sample_label }}</b>
-                  <StatusPill :tone="ratingTone(p.band)">
-                    <span class="num">{{ p.algo && p.algo.score }}</span> · {{ p.band || '—' }}
-                  </StatusPill>
-                  <StatusPill tone="plain">参考评级 {{ p.algo_rating || '—' }}</StatusPill>
-                  <StatusPill
-                    v-if="!gateOf(result) && p.rating && p.rating !== '无法判断'"
-                    tone="plain"
-                  >模型描述 {{ p.rating }}</StatusPill>
-                </div>
-                <div v-if="p.legibility_note" class="ex-note">
-                  可辨性说明：{{ p.legibility_note }}
-                </div>
-                <ScoreMeter v-if="p.algo" :score="p.algo.score" />
+            <div class="pair-tabs">
+              <button
+                v-for="(p, i) in q.top_pairs || []"
+                :key="i"
+                class="pair-tab"
+                :class="{ on: (openPair[qi] ?? 0) === i }"
+                @click="openPair = { ...openPair, [qi]: i }"
+              >
+                <span class="num">Top{{ i + 1 }}</span>
+                <span class="pair-tab-score num">{{ p.algo && p.algo.score }}</span>
+              </button>
+            </div>
+
+            <div
+              v-for="(p, i) in q.top_pairs || []"
+              :key="'p' + i"
+              v-show="(openPair[qi] ?? 0) === i"
+              class="pair"
+            >
+              <div class="pair-head">
+                <b>{{ p.sample_label }}</b>
+                <StatusPill :tone="ratingTone(p.band)">
+                  <span class="num">{{ p.algo && p.algo.score }}</span> · {{ p.band || '—' }}
+                </StatusPill>
+                <StatusPill tone="plain">参考评级 {{ p.algo_rating || '—' }}</StatusPill>
+                <StatusPill
+                  v-if="!gateOf(result) && p.rating && p.rating !== '无法判断'"
+                  tone="plain"
+                >模型描述 {{ p.rating }}</StatusPill>
+              </div>
+              <div v-if="p.legibility_note" class="ex-note">
+                可辨性说明：{{ p.legibility_note }}
+              </div>
+              <ScoreMeter v-if="p.algo" :score="p.algo.score" />
+
+              <details class="fold">
+                <summary>分项明细（{{ compCount(p) }} 项）</summary>
                 <div v-if="p.algo && p.algo.components" class="comps">
                   <div v-for="(c, name) in p.algo.components" :key="name" class="comp">
                     <span class="comp-name">{{ compLabel(name, c) }}</span>
@@ -157,39 +196,61 @@
                     <span class="comp-val num">{{ Math.round(c.similarity * 100) }}</span>
                   </div>
                 </div>
-              </div>
-
-              <details v-if="(q.algo_rank || []).length > 1" class="rank">
-                <summary>
-                  查看算法相似度排序（前 20 / 共 {{ q.algo_rank.length }} 对）
-                </summary>
-                <div
-                  v-for="(r, i) in q.algo_rank.slice(0, 20)"
-                  :key="i"
-                  class="rank-row"
-                  :class="{ dim: r.usable === false }"
-                >
-                  <span class="rank-name num">#{{ i + 1 }} {{ r.sample_label }}</span>
-                  <StatusPill v-if="r.usable === false" tone="red">无效</StatusPill>
-                  <StatusPill v-else-if="(r.screen || {}).verdict === '参考价值降低'" tone="amber">
-                    参考价值降低
-                  </StatusPill>
-                  <ScoreMeter :score="r.score" compact />
-                  <span class="comp-val num">{{ r.score }}</span>
-                </div>
-                <div
-                  v-for="(r, i) in q.algo_rank.filter((x) => x.usable === false)"
-                  :key="'sr' + i"
-                  class="ex-note"
-                >
-                  无效：{{ r.sample_label }} — {{ ((r.screen || {}).reasons || []).join('；') }}
-                </div>
               </details>
             </div>
-          </PanelCard>
 
+            <!-- 其余组合收成摘要行 -->
+            <div
+              v-for="(p, i) in q.top_pairs || []"
+              :key="'s' + i"
+              v-show="(openPair[qi] ?? 0) !== i"
+              class="pair-summary"
+              @click="openPair = { ...openPair, [qi]: i }"
+            >
+              <span class="num">Top{{ i + 1 }}</span>
+              <span class="ps-name">{{ p.sample_label }}</span>
+              <StatusPill :tone="ratingTone(p.band)">
+                <span class="num">{{ p.algo && p.algo.score }}</span> · {{ p.band || '—' }}
+              </StatusPill>
+              <ScoreMeter :score="(p.algo && p.algo.score) || 0" compact />
+            </div>
+
+            <details class="fold">
+              <summary>
+                算法相似度排序（前 20 / 共 {{ (q.algo_rank || []).length }} 对）
+              </summary>
+              <div
+                v-for="(r, i) in (q.algo_rank || []).slice(0, 20)"
+                :key="i"
+                class="rank-row"
+                :class="{ dim: r.usable === false }"
+              >
+                <span class="rank-name num">#{{ i + 1 }} {{ r.sample_label }}</span>
+                <StatusPill v-if="r.usable === false" tone="red">无效</StatusPill>
+                <StatusPill v-else-if="(r.screen || {}).verdict === '参考价值降低'" tone="amber">
+                  参考价值降低
+                </StatusPill>
+                <ScoreMeter :score="r.score" compact />
+                <span class="comp-val num">{{ r.score }}</span>
+              </div>
+              <div
+                v-for="(r, i) in (q.algo_rank || []).filter((x) => x.usable === false)"
+                :key="'sr' + i"
+                class="ex-note"
+              >
+                无效：{{ r.sample_label }} — {{ ((r.screen || {}).reasons || []).join('；') }}
+              </div>
+            </details>
+          </PanelCard>
+        </template>
+
+        <!-- ========== 视图 4：人工复审 ========== -->
+        <template v-else-if="view === 'review' && result">
+          <HelpNote v-if="!result.run_id" tone="danger">
+            当前结果未归档，无法保存复审或重算。请重新运行一次比对以生成归档。
+          </HelpNote>
           <ReviewPanel
-            v-if="result.run_id"
+            v-else
             :result="result"
             :reviews="reviews"
             :sample-images="samples"
@@ -202,7 +263,10 @@
             @reinclude="doReinclude"
             @save-review="submitReview"
           />
+        </template>
 
+        <!-- ========== 视图 5：分析报告 ========== -->
+        <template v-else-if="view === 'report' && result">
           <ReportPanel :report="result.report" @export="doExport" />
         </template>
       </main>
@@ -238,6 +302,8 @@ const props = defineProps({
 })
 
 const steps = ['上传材料', '量化比对', '特征分析', '人工复审', '分析报告']
+const view = ref('upload')
+const openPair = ref({})
 const questioned = ref([])
 const samples = ref([])
 const scenario = ref('')
@@ -254,13 +320,31 @@ const MAX_QUES = 5
 const MAX_SAMPLES = 500
 
 const canRun = computed(() => questioned.value.length > 0 && samples.value.length > 0)
-const currentStep = computed(() => (busy.value ? 2 : result.value ? 3 : 1))
+
+/* ---- 步骤条状态与视图切换 ---- */
+const currentStep = computed(() => {
+  if (busy.value) return 2
+  if (!result.value) return 1
+  return { upload: 1, analysis: 3, review: 4, report: 5 }[view.value] || 3
+})
 function stepClass(i) {
-  const cur = currentStep.value
   return {
-    active: i + 1 === cur,
-    done: i + 1 < cur,
+    active: i + 1 === currentStep.value,
+    done: i + 1 < currentStep.value,
   }
+}
+function stepJumpable(i) {
+  const n = i + 1
+  if (n === 1) return true
+  return !!result.value && (n === 3 || n === 4 || n === 5)
+}
+function gotoStep(i) {
+  const n = i + 1
+  if (n === 1) view.value = 'upload'
+  else if (n === 3) view.value = 'analysis'
+  else if (n === 4) view.value = 'review'
+  else if (n === 5) view.value = 'report'
+  window.scrollTo({ top: 0, behavior: 'smooth' })
 }
 
 function log(s) { logs.value.push(s) }
@@ -280,6 +364,8 @@ async function addFiles(list, target) {
 async function runCompare() {
   busy.value = true
   result.value = null
+  view.value = 'upload'
+  openPair.value = {}
   logs.value = []
   try {
     log('上传材料预处理中…')
@@ -299,6 +385,7 @@ async function runCompare() {
     if (j.run_id) log(`已存档 archive/${j.run_id}（分析记录与图片，可后期翻查）`)
     initReviews(null)
     loadRuns()
+    view.value = 'analysis'
   } catch (err) {
     log('出错：' + err.message)
   } finally {
@@ -471,6 +558,8 @@ async function openRun(runId) {
     initReviews(j.review)
     reviewMsg.value = j.review ? '已载入历史复审记录，可修改后重新提交' : ''
     log(`已载入 ${j.created_at || runId} 的分析记录与图片`)
+    openPair.value = {}
+    view.value = 'analysis'
     window.scrollTo({ top: 0, behavior: 'smooth' })
   } catch (err) {
     log('出错：' + err.message)
@@ -529,6 +618,10 @@ function compLabel(name, c) {
   return desc || name
 }
 
+function compCount(p) {
+  return p.algo && p.algo.components ? Object.keys(p.algo.components).length : 0
+}
+
 loadRuns()
 </script>
 
@@ -571,6 +664,13 @@ loadRuns()
   border-radius: var(--radius-pill);
   font-size: var(--fs-sm);
   color: var(--text-faint);
+}
+.stepper li.jumpable {
+  cursor: pointer;
+}
+.stepper li.jumpable:hover {
+  border-color: var(--accent);
+  color: var(--accent-text);
 }
 .stepper .dot {
   width: 8px;
@@ -650,19 +750,25 @@ loadRuns()
   color: var(--text-soft);
   margin: var(--sp-2) 0;
 }
-.q-block {
-  margin-top: var(--sp-5);
-  padding-top: var(--sp-4);
-  border-top: 1px solid var(--line);
-}
 .q-head {
   display: flex;
   gap: var(--sp-2);
   align-items: center;
   flex-wrap: wrap;
 }
-.extras {
+
+.fold {
   margin: var(--sp-3) 0;
+}
+.fold summary {
+  cursor: pointer;
+  font-size: var(--fs-sm);
+  color: var(--accent-text);
+  padding: var(--sp-1) 0;
+  user-select: none;
+}
+.extras {
+  margin-top: var(--sp-2);
   padding: var(--sp-3);
   background: var(--surface-2);
   border: var(--bw) solid var(--line);
@@ -674,9 +780,41 @@ loadRuns()
 .ex-note {
   font-size: var(--fs-xs);
   color: var(--text-faint);
+  margin-top: var(--sp-1);
 }
+
+.pair-tabs {
+  display: flex;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+  margin: var(--sp-3) 0 var(--sp-2);
+}
+.pair-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: 4px 12px;
+  border: var(--bw) solid var(--line);
+  border-radius: var(--radius-pill);
+  background: var(--surface);
+  color: var(--text-soft);
+  font-size: var(--fs-sm);
+  transition: all var(--dur-fast) var(--ease);
+}
+.pair-tab:hover {
+  border-color: var(--accent);
+}
+.pair-tab.on {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+.pair-tab-score {
+  font-weight: var(--fw-semibold);
+}
+
 .pair {
-  margin: var(--sp-4) 0;
+  margin: var(--sp-2) 0 var(--sp-3);
 }
 .pair-head {
   display: flex;
@@ -686,6 +824,29 @@ loadRuns()
   margin-bottom: var(--sp-2);
   font-size: var(--fs-sm);
 }
+
+.pair-summary {
+  display: grid;
+  grid-template-columns: 42px minmax(0, 1fr) auto 120px;
+  gap: var(--sp-2);
+  align-items: center;
+  padding: var(--sp-2) var(--sp-2);
+  margin: var(--sp-1) 0;
+  border-radius: var(--radius-md);
+  cursor: pointer;
+  font-size: var(--fs-sm);
+  color: var(--text-soft);
+  transition: background var(--dur-fast) var(--ease);
+}
+.pair-summary:hover {
+  background: var(--surface-2);
+}
+.ps-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .comps {
   margin-top: var(--sp-2);
 }
@@ -708,15 +869,7 @@ loadRuns()
   font-size: var(--fs-sm);
   color: var(--text);
 }
-.rank {
-  margin-top: var(--sp-3);
-}
-.rank summary {
-  cursor: pointer;
-  font-size: var(--fs-sm);
-  color: var(--text-soft);
-  padding: var(--sp-2) 0;
-}
+
 .rank-row {
   display: grid;
   grid-template-columns: 230px auto 1fr 36px;

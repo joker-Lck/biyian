@@ -24,3 +24,10 @@ Thumbs.db
 
 # 国标文本受版权保护，不入库（公开库）
 标准文本/
+
+# 涓存椂/鏈湴鍨冨溇
+arxiv_test.xml
+*.tmp
+*.log
+data/gold_pairs/
+data/gold_pairs_cvl/

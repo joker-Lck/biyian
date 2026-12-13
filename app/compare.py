@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import base64
+import os
 import re
 from concurrent.futures import ThreadPoolExecutor
 
@@ -80,6 +81,58 @@ COMPARE_PROMPT = """请比对图片中的两份笔迹：图1为**检材**（有�
 - 分析置信度：高 / 中 / 低
 - 建议：（下一步行动建议，如"差异在正常书写波动范围内""差异点较多建议补充同期样本""建议申请司法鉴定进一步核查"等）"""
 
+# 盲评提示词：不含算法分项，避免锚定；用于两路互校的第一路
+COMPARE_BLIND_PROMPT = """请比对图片中的两份笔迹：图1为**检材**（有争议的笔迹），图2为**样本**（比对参照）。
+
+注意：本次**不提供任何算法量化结果**，请你只依据目视观察独立判断（盲评）。
+
+比对方法：
+1. 先分别观察两份笔迹的整体书写风貌
+2. 逐一比对：字形结构、笔画形态、起收笔、转折、书写习惯、布局特征
+3. 列出符合点与差异点，每点须具体到可核验的表现
+4. 对差异点区分"本质差异"与"非本质差异"
+
+输出 markdown，严格用以下结构：
+
+### 符合点
+1. **[特征维度]**：两份笔迹各自的对应表现
+
+### 差异点
+1. **[特征维度]**：各自表现 | 性质：本质差异/非本质差异 | 说明：判断依据
+
+### 比对结果参考
+- 特征符合度评级：基本符合 / 稍有差异 / 差异显著 / 差异明显
+- 分析置信度：高 / 中 / 低
+- 建议：（下一步行动建议）"""
+
+RECONCILE_PROMPT = """下面有两份对同一对笔迹（图1检材、图2样本）的分析：
+【盲评】仅目视观察得出；【算评】在告知算法量化结果后得出。
+
+{blind}
+
+---
+
+{with_algo}
+
+---
+
+算法量化简表：
+{algo}
+
+请做一致性仲裁（输出 markdown）：
+
+### 一致性核对
+（盲评与算评的评级/置信度是否一致；一致或分歧点）
+
+### 仲裁结论
+- 特征符合度评级：基本符合 / 稍有差异 / 差异显著 / 差异明显
+- 分析置信度：高 / 中 / 低
+- 仲裁说明：（若两路一致则写"双路一致"；若分歧，说明更采信哪一路及原因——
+  例如盲评未被算法锚定、或算评捕捉到盲评忽略的结构细节。不作真实性结论。）
+
+### 建议
+（下一步行动建议）"""
+
 RATING_RE = re.compile(
     r"特征符合度评级\**\s*[：:]\s*\**\s*"
     r"(基本符合|稍有差异|差异显著|差异明显|高度符合|存在显著差异)")
@@ -121,7 +174,19 @@ def extract_features(llm, img_b64: str, label: str) -> dict:
 
 def compare_pair(llm, q_b64: str, s_b64: str, algo: dict,
                  s_label: str = "样本") -> dict:
-    """检材-样本双图比对：算法量化 + VLM 可解释分析。"""
+    """检材-样本双图比对：算法量化 + VLM 可解释分析。
+
+    两路互校（BIYIAN_VLM_TWOPASS=1，默认开）：先盲评（不给算法分项，消锚定），
+    再算评（给算法分项），最后仲裁合并。任一环节失败则退回单路算评。
+    """
+    twopass = os.environ.get("BIYIAN_VLM_TWOPASS", "1") != "0"
+    blind_md = ""
+    if twopass:
+        try:
+            blind_md = llm.chat_with_images(SYSTEM, COMPARE_BLIND_PROMPT, [q_b64, s_b64]).strip()
+        except Exception:  # noqa: BLE001
+            blind_md = ""
+
     prompt = COMPARE_PROMPT.format(algo=_algo_brief(algo))
     if s_label and s_label != "样本":
         prompt += f"\n\n（图2样本说明：{s_label}）"
@@ -131,6 +196,19 @@ def compare_pair(llm, q_b64: str, s_b64: str, algo: dict,
     if not md.strip():
         md = ("（模型本次未返回该对比对的分析内容，请重新分析；"
               "算法量化结果仍有效，见排序表）")
+
+    if blind_md:
+        try:
+            merged = llm.chat_with_images(
+                SYSTEM,
+                RECONCILE_PROMPT.format(blind=blind_md, with_algo=md.strip(),
+                                        algo=_algo_brief(algo)),
+                [q_b64, s_b64],
+            ).strip()
+            if merged:
+                md = merged
+        except Exception:  # noqa: BLE001
+            pass
 
     rating = None
     m = RATING_RE.search(md)
@@ -149,11 +227,14 @@ def compare_pair(llm, q_b64: str, s_b64: str, algo: dict,
     return {
         "sample_label": s_label,
         "markdown": md.strip(),
+        "blind_markdown": blind_md,
         "rating": rating or "无法判断",
         "confidence": confidence or "低",
         "suggestion": suggestion or "建议由人工复核并考虑申请司法鉴定",
         "algo": algo,
         "algo_rating": algo_rating_of(algo["score"]),
+        "decision": algo.get("decision", "uncertain"),
+        "probability": algo.get("probability"),
     }
 
 
@@ -170,25 +251,37 @@ def aggregate_rating(ratings: list[str]) -> str:
     return tied[0]
 
 
-def reconcile(vlm_rating: str, algo_rating: str, vlm_conf: str) -> tuple[str, str, str]:
+def reconcile(vlm_rating: str, algo_rating: str, vlm_conf: str,
+              decision: str | None = None, probability: float | None = None
+              ) -> tuple[str, str, str]:
     """VLM 与算法互相校验：评级不一致时取保守方向，置信度降为低。
 
     模型未给出可解析评级（如「无法判断」或空）时，不以它一票否决：
     按算法几条特征值的加权占比出具评级，并标明来源与低置信度。
+
+    decision（app.fusion 双阈值）为 uncertain 时强制降置信，并提示存疑/送检。
     """
     vlm_rating, algo_rating = norm_rating(vlm_rating), norm_rating(algo_rating)
+    extra = ""
+    if decision == "uncertain":
+        ptxt = f"（校准概率 {probability:.0%}）" if probability is not None else ""
+        extra = (f"算法双阈值决策为「存疑」{ptxt}，落在拒识带/档位边界，"
+                 f"不作跨档硬判，建议补充样本或送检")
     if vlm_rating not in RATING_ORDER and algo_rating in RATING_ORDER:
-        return (algo_rating, "低",
-                f"模型未给出可解析评级（{vlm_rating or '空'}），"
+        conf = "低"
+        return (algo_rating, conf,
+                (extra + "；" if extra else "")
+                + f"模型未给出可解析评级（{vlm_rating or '空'}），"
                 f"按算法特征加权结果出具「{algo_rating}」")
     if vlm_rating not in RATING_ORDER or algo_rating not in RATING_ORDER:
-        return vlm_rating, vlm_conf, ""
+        return vlm_rating, "低" if extra else vlm_conf, extra
     vi, ai = RATING_ORDER.index(vlm_rating), RATING_ORDER.index(algo_rating)
     if vi == ai:
-        return vlm_rating, vlm_conf, ""
+        return vlm_rating, ("低" if extra else vlm_conf), extra
     worst = RATING_ORDER[max(vi, ai)]
     return (worst, "低",
-            f"模型评级（{vlm_rating}）与算法评级（{algo_rating}）不一致，"
+            (extra + "；" if extra else "")
+            + f"模型评级（{vlm_rating}）与算法评级（{algo_rating}）不一致，"
             f"已按保守方向取「{worst}」，置信度降为「低」")
 
 
@@ -198,17 +291,27 @@ def vote_rating(deep: list[dict]) -> str:
 
 
 def _suggest_for(rating: str, confidence: str, pair_suggestion: str,
-                 notes: list[str]) -> str:
+                 notes: list[str], append_notes: bool = True) -> str:
     if rating == "差异明显":
         suggestion = "比对发现本质差异特征，建议申请司法鉴定进一步核查，或补充更多同期样本"
     elif rating == "差异显著":
         suggestion = "差异点较多，建议补充样本（尽量同期、同工具、同书写条件）后再比对，必要时申请司法鉴定"
     elif confidence == "低":
-        suggestion = "图片质量或特征可辨识度不足，建议重新采集清晰样本后再比对"
+        # 低置信可能来自图像质量、样本量、存疑带、模型分歧——不一律归咎于图片质量
+        joined = "；".join(n for n in notes if n) if notes else ""
+        if any(k in joined for k in ("模糊", "墨迹过少", "清晰度", "图像质量")):
+            suggestion = "图片质量或特征可辨识度不足，建议重新采集清晰样本后再比对"
+        elif any(k in joined for k in ("存疑", "拒识", "送检", "不一致")):
+            suggestion = ("比对结果落在存疑带或算法与模型结论不一致，"
+                          "建议补充同期样本并人工回看原图后综合判断，必要时送检")
+        elif "样本仅" in joined or "书写变异" in joined:
+            suggestion = "可用样本偏少，未估计书写人自身书写变异，建议补充同期、同书写条件样本后再比对"
+        else:
+            suggestion = "分析置信度不足，建议人工复核原图并补充可比样本后重新分析"
     else:
         suggestion = pair_suggestion
-    if notes:
-        suggestion += "。" + "；".join(notes)
+    if notes and append_notes:
+        suggestion += "。" + "；".join(n for n in notes if n)
     return suggestion
 
 
@@ -258,16 +361,21 @@ def apply_assessment(q_out: list[dict], q_b64s: list[str]) -> None:
     for i, block in enumerate(q_out):
         top = block["pairs"][0] if block["pairs"] else None
         n_usable = rating_mod.usable_count(block["pairs"])
-        g = rating_mod.gate(n_usable)
-        basis = rating_mod.basis_rows(top["algo"]) if top else []
+        top_algo = top["algo"] if top else None
+        g = rating_mod.gate(n_usable, top_algo)
+        basis = rating_mod.basis_rows(top_algo) if top else []
+        q_note = rating_mod.quality_note(top_algo) if top_algo else ""
         block["assessment"] = {
             "status": g["status"],
             "reason": g["reason"],
             "n_usable": n_usable,
             "min_samples": rating_mod.MIN_SAMPLES,
-            "reference_score": top["algo"]["score"] if top else None,
-            "reference_band": score_band(top["algo"]["score"]) if top else "",
-            "reference_rating": algo_rating_of(top["algo"]["score"]) if top else "",
+            "reference_score": top_algo["score"] if top_algo else None,
+            "reference_band": score_band(top_algo["score"]) if top_algo else "",
+            "reference_rating": algo_rating_of(top_algo["score"]) if top_algo else "",
+            "reference_decision": (top_algo or {}).get("decision", ""),
+            "reference_probability": (top_algo or {}).get("probability"),
+            "quality_note": q_note,
             "agree_share": rating_mod.agree_share(basis) if basis else {},
             "sample_caveat": ("" if n_usable >= 3 else
                               f"可用样本仅 {n_usable} 份，未估计书写人自身书写变异，"
@@ -284,10 +392,22 @@ def apply_assessment(q_out: list[dict], q_b64s: list[str]) -> None:
                 "本次无可用样本（全部经书写状态筛查剔除），无法出具特征符合度评级；"
                 "建议在人工复审中复核筛除结论并重新纳入，或补充与检材同期、同书写工具、"
                 "同书写条件的样本后重新分析。")
-        elif n_usable < 3 and block.get("suggestion"):
-            block["suggestion"] += (
-                f"。本次可用样本仅 {n_usable} 份，未估计书写人自身书写变异，"
-                "评级按算法特征加权占比给出，置信度低")
+        else:
+            extra_notes = []
+            if n_usable < 3:
+                extra_notes.append(
+                    f"本次可用样本仅 {n_usable} 份，未估计书写人自身书写变异，"
+                    "评级按算法特征加权占比给出，置信度低")
+            if q_note:
+                extra_notes.append(q_note)
+            if (top_algo or {}).get("decision") == "uncertain":
+                extra_notes.append("算法双阈值决策为存疑，建议补充样本或送检")
+            if extra_notes and block.get("suggestion"):
+                block["suggestion"] += "。" + "；".join(extra_notes)
+            low_q = bool(top_algo) and rating_mod.is_low_quality(top_algo)
+            uncertain = (top_algo or {}).get("decision") == "uncertain"
+            if low_q or uncertain:
+                block["confidence"] = "低"
 
 
 def finalize_overall(q_out: list[dict]) -> tuple[str, str, str]:
@@ -307,8 +427,18 @@ def finalize_overall(q_out: list[dict]) -> tuple[str, str, str]:
                       "建议补充与检材书写模式、书写条件相同或相近的样本后重新比对"
                       "（GB/T 37239—2018 5.4.2.2）")
     else:
+        all_notes: list[str] = []
+        for b in q_out:
+            all_notes.extend(d.get("note") or "" for d in (b.get("deep") or []) if d.get("note"))
+            qa = (b.get("assessment") or {}).get("quality_note") or ""
+            if qa:
+                all_notes.append(qa)
+            if (b.get("assessment") or {}).get("reference_decision") == "uncertain":
+                all_notes.append("算法双阈值决策为存疑，建议补充样本或送检")
         suggestion = _suggest_for(overall, overall_conf,
-                                  q_out[0]["suggestion"] if q_out else "", [])
+                                  q_out[0]["suggestion"] if q_out else "",
+                                  [n for n in all_notes if n],
+                                  append_notes=False)
     if len(q_out) > 1:
         suggestion += "。" + "；".join(
             f"{b['label']}：{b['rating']}" for b in q_out)
@@ -339,7 +469,8 @@ def include_pairs(llm, result: dict, q_b64s: list[str], s_b64s: list[str],
                               base64.b64decode(s_b64s[j]))
         pair = compare_pair(llm, q_b64s[i], s_b64s[j], algo, label)
         pair["rating"], pair["confidence"], pair["note"] = reconcile(
-            pair["rating"], algo_rating_of(algo["score"]), pair["confidence"])
+            pair["rating"], algo_rating_of(algo["score"]), pair["confidence"],
+            decision=algo.get("decision"), probability=algo.get("probability"))
         rec = {
             "sample_index": j, "sample_label": label, "algo": algo,
             "algo_rating": algo_rating_of(algo["score"]),
@@ -531,7 +662,9 @@ def compare_all(llm, q_items: list[dict], samples: list[dict],
         pair = compare_pair(llm, q_items[i]["b64"], s["b64"],
                             rec["algo"], rec["sample_label"])
         pair["rating"], pair["confidence"], pair["note"] = reconcile(
-            pair["rating"], pair["algo_rating"], pair["confidence"])
+            pair["rating"], pair["algo_rating"], pair["confidence"],
+            decision=rec["algo"].get("decision"),
+            probability=rec["algo"].get("probability"))
         rec.update({k: pair[k] for k in
                     ("markdown", "rating", "confidence", "suggestion", "note")})
         rec["deep"] = True

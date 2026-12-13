@@ -103,6 +103,54 @@ class PKSampler(Sampler):
 
 # ---------------------------------------------------------------- 数据
 
+def domain_randomize(img: Image.Image, rng: random.Random | None = None) -> Image.Image:
+    """域随机化：模拟手机拍摄/复印翻拍条件（几何+光度+压缩）。
+
+    与 features.eval 的强增强互补——这里模拟**采集域差**（透视/径向/阴影/JPEG），
+    而不是"再写一次"的类内书写变异。用于训练侧隐式域适应，
+    避免扫描库训练的嵌入在手机拍摄件上漂移。
+    """
+    rng = rng or random.Random(0)
+    im = img.convert("RGB")
+    w, h = im.size
+    # 1) 轻透视/仿射（模拟拍歪）
+    if rng.random() < 0.7:
+        max_dx = 0.06 * w
+        max_dy = 0.04 * h
+        coeffs = (
+            1.0, rng.uniform(-0.04, 0.04), rng.uniform(-max_dx, max_dx),
+            rng.uniform(-0.04, 0.04), 1.0, rng.uniform(-max_dy, max_dy),
+        )
+        im = im.transform((w, h), Image.Transform.AFFINE, coeffs,
+                          resample=Image.Resampling.BICUBIC, fillcolor="white")
+    # 2) 径向畸变近似（枕形/桶形：用缩放+柱面切变近似，成本低）
+    if rng.random() < 0.4:
+        s = rng.uniform(0.96, 1.04)
+        nw, nh = max(8, int(w * s)), max(8, int(h * s))
+        im2 = im.resize((nw, nh), Image.Resampling.BICUBIC)
+        canvas = Image.new("RGB", (w, h), "white")
+        canvas.paste(im2, ((w - nw) // 2, (h - nh) // 2))
+        im = canvas
+    # 3) 阴影条带 / 光照渐变
+    if rng.random() < 0.5:
+        arr = np.asarray(im).astype(np.float32)
+        yy = np.linspace(0, 1, h, dtype=np.float32)[:, None, None]
+        if rng.random() < 0.5:  # 渐变
+            arr = arr * (0.75 + 0.35 * yy if rng.random() < 0.5 else 1.1 - 0.3 * yy)
+        else:  # 阴影带
+            c = rng.uniform(0.25, 0.75)
+            band = np.exp(-0.5 * ((yy - c) / rng.uniform(0.06, 0.15)) ** 2)
+            arr = arr * (1.0 - 0.35 * band)
+        im = Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8))
+    # 4) JPEG 压缩伪影
+    if rng.random() < 0.5:
+        buf = io.BytesIO()
+        im.save(buf, format="JPEG", quality=rng.choice([55, 70, 85]))
+        buf.seek(0)
+        im = Image.open(buf).convert("RGB")
+    return im
+
+
 def render_font(font_path: str, text: str, seed: int, size: int = 96) -> Image.Image:
     rng = np.random.default_rng(seed)
     font = ImageFont.truetype(font_path, size)
@@ -143,14 +191,22 @@ class SynthWriterSet(Dataset):
 
 
 class FolderWriterSet(Dataset):
-    """真实数据：data_dir/<writer_id>/*.png|jpg。缓存键=书写人/文件名。"""
+    """真实数据：data_dir/<writer_id>/*.png|jpg。缓存键=书写人/文件名。
 
-    def __init__(self, items: list[tuple[Path, int]], cache_dir: Path | None = None):
+    domain_aug=True 时对原始图做采集域随机化（透视/阴影/JPEG），并跳过灰度缓存
+    （每次增强不同，缓存会锁死增强）。
+    """
+
+    def __init__(self, items: list[tuple[Path, int]], cache_dir: Path | None = None,
+                 domain_aug: bool = False, seed: int = 0):
         self.items = items
         self.cache_dir = cache_dir
+        self.domain_aug = domain_aug
+        self._rng = random.Random(seed)
 
     @classmethod
-    def from_dir(cls, data_dir: Path, cache_dir: Path | None = None) -> "FolderWriterSet":
+    def from_dir(cls, data_dir: Path, cache_dir: Path | None = None,
+                 domain_aug: bool = False) -> "FolderWriterSet":
         items: list[tuple[Path, int]] = []
         writers = sorted(p for p in data_dir.iterdir() if p.is_dir())
         for wi, wd in enumerate(writers):
@@ -159,7 +215,7 @@ class FolderWriterSet(Dataset):
                     items.append((f, wi))
         if not items:
             raise SystemExit(f"{data_dir} 下没有 <writer_id>/*.png 结构的数据")
-        return cls(items, cache_dir)
+        return cls(items, cache_dir, domain_aug=domain_aug)
 
     @property
     def labels(self) -> list[int]:
@@ -170,10 +226,14 @@ class FolderWriterSet(Dataset):
 
     def __getitem__(self, i: int):
         p, label = self.items[i]
+        img = Image.open(p).convert("RGB")
+        if self.domain_aug:
+            img = domain_randomize(img, self._rng)
+            return pil_to_model_input(img), label
         key = None
         if self.cache_dir is not None:
             key = str(self.cache_dir / f"w{label:04d}" / p.name.replace(p.suffix, ".png"))
-        return pil_to_model_input(Image.open(p).convert("RGB"), key), label
+        return pil_to_model_input(img, key), label
 
 
 # ---------------------------------------------------------------- 模型与损失
@@ -269,6 +329,10 @@ def main() -> None:
     ap.add_argument("--arch", choices=["resnet18", "resnet50"], default="resnet18")
     ap.add_argument("--out", type=Path, default=Path("data/models/embed_v1.pt"))
     ap.add_argument("--no-pretrained", action="store_true")
+    ap.add_argument("--domain-aug", action="store_true",
+                    help="训练侧采集域随机化（透视/阴影/JPEG），模拟手机拍摄域差")
+    ap.add_argument("--pairwise-finetune", action="store_true",
+                    help="ArcFace 预训练后做同/异对二分类精调（直接优化验证目标）")
     args = ap.parse_args()
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -277,7 +341,7 @@ def main() -> None:
         print(f"gpu={torch.cuda.get_device_name(0)}")
 
     if args.data_dir:
-        full = FolderWriterSet.from_dir(args.data_dir)
+        full = FolderWriterSet.from_dir(args.data_dir, domain_aug=args.domain_aug)
         writers = sorted(set(full.labels))
         random.Random(0).shuffle(writers)
         cut = max(2, int(len(writers) * 0.75))
@@ -287,10 +351,13 @@ def main() -> None:
         # 训练标签重映射为 0..n-1（原始编号稀疏，ArcFace 类矩阵按连续编号）
         remap = {w: i for i, w in enumerate(sorted(train_w))}
         train_items = [(p, remap[y]) for p, y in train_items]
-        train_ds = FolderWriterSet(train_items, args.cache_dir / "train")
+        train_ds = FolderWriterSet(train_items, args.cache_dir / "train",
+                                   domain_aug=args.domain_aug)
         test_ds = FolderWriterSet(test_items, args.cache_dir / "test")
         print(f"真实数据：{len(full)} 张 / {len(writers)} 位书写人 → "
               f"训练 {len(train_w)} 人 {len(train_items)} 张，留出 {len(writers) - cut} 人 {len(test_items)} 张")
+        if args.domain_aug:
+            print("域随机化已启用（透视/阴影/JPEG，跳过灰度缓存）")
     else:
         fonts = [f for f in FONTS if Path(f).exists()]
         if len(fonts) < 6:
@@ -331,6 +398,54 @@ def main() -> None:
         print(f"epoch {ep:2d}/{args.epochs}  arcface loss {total / max(1, nb):.4f}"
               f"  lr {sched.get_last_lr()[0]:.2e}")
 
+    # ---- Pairwise 精调（可选）：同/异对二分类，直接优化验证目标 ----
+    if args.pairwise_finetune:
+        print("pairwise 精调：同/异对 BCE（ArcFace 之后，验证目标对齐）")
+        model.train()
+        pw_loader = DataLoader(train_ds, batch_size=32, shuffle=True, num_workers=0)
+        emb_list, lab_list = [], []
+        model.eval()
+        with torch.no_grad():
+            for x, y in pw_loader:
+                emb_list.append(model(x.to(device)).cpu())
+                lab_list.append(y)
+        emb_all = torch.cat(emb_list)
+        lab_all = torch.cat(lab_list).numpy()
+        rng_pw = np.random.default_rng(1)
+        pairs_a, pairs_b, pairs_y = [], [], []
+        n = len(emb_all)
+        for _ in range(min(8000, n * 4)):
+            i, j = rng_pw.integers(0, n, 2)
+            if i == j:
+                continue
+            pairs_a.append(i)
+            pairs_b.append(j)
+            pairs_y.append(1.0 if lab_all[i] == lab_all[j] else 0.0)
+        if pairs_y:
+            # 小型温度缩放 + 偏置的精调头（只调标度，不动主干，防过拟合）
+            temp = nn.Parameter(torch.tensor(8.0))
+            bias = nn.Parameter(torch.tensor(-2.0))
+            opt_pw = torch.optim.Adam([temp, bias], lr=0.05)
+            A = emb_all[pairs_a].to(device)
+            B = emb_all[pairs_b].to(device)
+            Y = torch.tensor(pairs_y, dtype=torch.float32, device=device)
+            cos = F.cosine_similarity(A, B)
+            for _ in range(80):
+                logits = temp.clamp(0.1, 50) * cos + bias
+                loss = F.binary_cross_entropy_with_logits(logits, Y)
+                opt_pw.zero_grad()
+                loss.backward()
+                opt_pw.step()
+            print(f"pairwise 精调完成：loss={float(loss):.4f}  "
+                  f"temp={float(temp.clamp(0.1, 50)):.2f}  bias={float(bias):.2f}")
+            # 把温度/偏置存进 checkpoint，推理时可用于分数校准先验
+            pair_scale = float(temp.clamp(0.1, 50))
+            pair_bias = float(bias)
+        else:
+            pair_scale, pair_bias = None, None
+    else:
+        pair_scale, pair_bias = None, None
+
     ev = evaluate(model, test_ds, device)
     print(f"评估（留出书写人）: EER={ev['eer']:.2%}  AUC={ev['auc']}  "
           f"同类均分 {ev['same_mean']} / 异类均分 {ev['diff_mean']}")
@@ -342,6 +457,9 @@ def main() -> None:
         "img_size": IMG,
         "arch": args.arch,
         "eval": ev,
+        "pair_scale": pair_scale,
+        "pair_bias": pair_bias,
+        "domain_aug": args.domain_aug,
         "data": str(args.data_dir) if args.data_dir else "synthetic-fonts",
     }, args.out)
     print(f"已保存 {args.out}")

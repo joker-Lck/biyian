@@ -49,10 +49,22 @@ def prepare_image(filename: str, data: bytes) -> tuple[str, dict]:
     png = buf.getvalue()
     if len(png) > MAX_BYTES:
         raise ImageError("归一化后图片过大，请裁剪到笔迹主体区域后重试")
+    # 机型/焦距元数据（供报告与径向粗校正粗分档；PNG 归一化后原 EXIF 丢失）
+    exif = {}
+    try:
+        from app.rectify import read_exif_model, device_bucket
+        exif = read_exif_model(data)
+        if exif:
+            exif["device_bucket"] = device_bucket(exif)
+    except Exception:  # noqa: BLE001
+        pass
     return base64.b64encode(png).decode(), {
         "filename": filename,
         "original_format": fmt or ext.lstrip(".") or "unknown",
         "width": img.width,
         "height": img.height,
         "size_bytes": len(data),
+        "device_model": exif.get("device_model", ""),
+        "device_bucket": exif.get("device_bucket", "unknown"),
+        "focal_mm": exif.get("focal_mm"),
     }

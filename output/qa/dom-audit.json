@@ -135,14 +135,114 @@
     "radius": "0px"
    },
    {
+    "sel": ".tag",
+    "font": "\"PingFang SC\", \"Microsoft YaHei\", \"Segoe",
+    "size": "11px",
+    "weight": "400",
+    "lh": "16.5px",
+    "color": "rgb(138, 90, 14)",
+    "bg": "rgb(248, 240, 226)",
+    "contrast": 5.23,
+    "radius": "999px"
+   },
+   {
+    "sel": ".panel-head h3",
+    "font": "\"Noto Serif SC\", \"Source Han Serif SC\", ",
+    "size": "15px",
+    "weight": "600",
+    "lh": "24px",
+    "color": "rgb(30, 36, 43)",
+    "bg": "rgb(255, 255, 255)",
+    "contrast": 15.64,
+    "radius": "0px"
+   },
+   {
+    "sel": ".foot",
+    "font": "\"PingFang SC\", \"Microsoft YaHei\", \"Segoe",
+    "size": "11px",
+    "weight": "400",
+    "lh": "17.6px",
+    "color": "rgb(99, 108, 120)",
+    "bg": "rgb(242, 243, 245)",
+    "contrast": 4.79,
+    "radius": "0px"
+   },
+   {
+    "sel": ".rail-label",
+    "font": "\"PingFang SC\", \"Microsoft YaHei\", \"Segoe",
+    "size": "13px",
+    "weight": "600",
+    "lh": "normal",
+    "color": "rgb(30, 78, 140)",
+    "bg": "rgb(255, 255, 255)",
+    "contrast": 8.32,
+    "radius": "0px"
+   },
+   {
+    "sel": ".suggestion",
+    "font": "\"PingFang SC\", \"Microsoft YaHei\", \"Segoe",
+    "size": "12px",
+    "weight": "400",
+    "lh": "19.2px",
+    "color": "rgb(86, 96, 112)",
+    "bg": "rgb(255, 255, 255)",
+    "contrast": 6.36,
+    "radius": "0px"
+   },
+   {
+    "sel": ".comp-name",
+    "font": "\"PingFang SC\", \"Microsoft YaHei\", \"Segoe",
+    "size": "12px",
+    "weight": "400",
+    "lh": "19.2px",
+    "color": "rgb(86, 96, 112)",
+    "bg": "rgb(255, 255, 255)",
+    "contrast": 6.36,
+    "radius": "0px"
+   }
+  ],
+  "overflow": [],
+  "contrast": [],
+  "texts": {
+   "title": "笔鉴——笔迹比对智能分析助手",
+   "h2": "手写笔迹比对",
+   "wordmark": "笔鉴",
+   "footer": "笔鉴——笔迹比对智能分析助手 · 开源算法组件 OpenCV / scikit-image / NumPy · 本分析不构成司法鉴定意见 · AI 生成内容已标注"
+  }
+ },
+ "review": {
+  "views": [
+   {
+    "sel": "h2",
+    "font": "\"Noto Serif SC\", \"Source Han Serif SC\", ",
+    "size": "19px",
+    "weight": "600",
+    "lh": "30.4px",
+    "color": "rgb(30, 36, 43)",
+    "bg": "rgb(242, 243, 245)",
+    "contrast": 14.09,
+    "radius": "0px"
+   },
+   {
+    "sel": ".sub",
+    "font": "\"PingFang SC\", \"Microsoft YaHei\", \"Segoe",
+    "size": "12px",
+    "weight": "400",
+    "lh": "19.2px",
+    "color": "rgb(86, 96, 112)",
+    "bg": "rgb(242, 243, 245)",
+    "contrast": 5.73,
+    "radius": "0px"
+   },
+   {
     "sel": ".btn.primary",
     "font": "\"PingFang SC\", \"Microsoft YaHei\", \"Segoe",
     "size": "13px",
     "weight": "600",
     "lh": "normal",
     "color": "rgb(255, 255, 255)",
-    "bg": "rgb(23, 62, 114)",
-    "contrast": 10.67,
+    "bg": "rgb(30, 78, 140)",
+    "contrast": 8.32,
     "radius": "6px"
    },
    {
@@ -157,15 +257,93 @@
     "radius": "999px"
    },
    {
-    "sel": ".input",
+    "sel": ".panel-head h3",
+    "font": "\"Noto Serif SC\", \"Source Han Serif SC\", ",
+    "size": "15px",
+    "weight": "600",
+    "lh": "24px",
+    "color": "rgb(30, 36, 43)",
+    "bg": "rgb(255, 255, 255)",
+    "contrast": 15.64,
+    "radius": "0px"
+   },
+   {
+    "sel": ".foot",
+    "font": "\"PingFang SC\", \"Microsoft YaHei\", \"Segoe",
+    "size": "11px",
+    "weight": "400",
+    "lh": "17.6px",
+    "color": "rgb(99, 108, 120)",
+    "bg": "rgb(242, 243, 245)",
+    "contrast": 4.79,
+    "radius": "0px"
+   },
+   {
+    "sel": ".rail-label",
     "font": "\"PingFang SC\", \"Microsoft YaHei\", \"Segoe",
     "size": "13px",
-    "weight": "400",
+    "weight": "600",
     "lh": "normal",
+    "color": "rgb(30, 78, 140)",
+    "bg": "rgb(255, 255, 255)",
+    "contrast": 8.32,
+    "radius": "0px"
+   }
+  ],
+  "overflow": [],
+  "contrast": [],
+  "texts": {
+   "title": "笔鉴——笔迹比对智能分析助手",
+   "h2": "手写笔迹比对",
+   "wordmark": "笔鉴",
+   "footer": "笔鉴——笔迹比对智能分析助手 · 开源算法组件 OpenCV / scikit-image / NumPy · 本分析不构成司法鉴定意见 · AI 生成内容已标注"
+  }
+ },
+ "report": {
+  "views": [
+   {
+    "sel": "h2",
+    "font": "\"Noto Serif SC\", \"Source Han Serif SC\", ",
+    "size": "19px",
+    "weight": "600",
+    "lh": "30.4px",
     "color": "rgb(30, 36, 43)",
     "bg": "rgb(242, 243, 245)",
     "contrast": 14.09,
+    "radius": "0px"
+   },
+   {
+    "sel": ".sub",
+    "font": "\"PingFang SC\", \"Microsoft YaHei\", \"Segoe",
+    "size": "12px",
+    "weight": "400",
+    "lh": "19.2px",
+    "color": "rgb(86, 96, 112)",
+    "bg": "rgb(242, 243, 245)",
+    "contrast": 5.73,
+    "radius": "0px"
+   },
+   {
+    "sel": ".btn.primary",
+    "font": "\"PingFang SC\", \"Microsoft YaHei\", \"Segoe",
+    "size": "13px",
+    "weight": "600",
+    "lh": "normal",
+    "color": "rgb(255, 255, 255)",
+    "bg": "rgb(30, 78, 140)",
+    "contrast": 8.32,
     "radius": "6px"
+   },
+   {
+    "sel": ".tag",
+    "font": "\"PingFang SC\", \"Microsoft YaHei\", \"Segoe",
+    "size": "11px",
+    "weight": "400",
+    "lh": "16.5px",
+    "color": "rgb(138, 90, 14)",
+    "bg": "rgb(248, 240, 226)",
+    "contrast": 5.23,
+    "radius": "999px"
    },
    {
     "sel": ".panel-head h3",
@@ -209,39 +387,6 @@
     "color": "rgb(30, 78, 140)",
     "bg": "rgb(255, 255, 255)",
     "contrast": 8.32,
-    "radius": "0px"
-   },
-   {
-    "sel": ".suggestion",
-    "font": "\"PingFang SC\", \"Microsoft YaHei\", \"Segoe",
-    "size": "12px",
-    "weight": "400",
-    "lh": "19.2px",
-    "color": "rgb(86, 96, 112)",
-    "bg": "rgb(255, 255, 255)",
-    "contrast": 6.36,
-    "radius": "0px"
-   },
-   {
-    "sel": ".tray-title",
-    "font": "\"PingFang SC\", \"Microsoft YaHei\", \"Segoe",
-    "size": "13px",
-    "weight": "400",
-    "lh": "20.8px",
-    "color": "rgb(86, 96, 112)",
-    "bg": "rgb(242, 243, 245)",
-    "contrast": 5.73,
-    "radius": "0px"
-   },
-   {
-    "sel": ".comp-name",
-    "font": "\"PingFang SC\", \"Microsoft YaHei\", \"Segoe",
-    "size": "12px",
-    "weight": "400",
-    "lh": "19.2px",
-    "color": "rgb(86, 96, 112)",
-    "bg": "rgb(255, 255, 255)",
-    "contrast": 6.36,
     "radius": "0px"
    }
   ],

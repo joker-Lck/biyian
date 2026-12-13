@@ -42,20 +42,53 @@ COMPONENTS = [
 ]
 
 
+def quality_note(algo: dict) -> str:
+    """采集质量提示：任一侧模糊/墨迹过少时给出降置信理由。"""
+    q = (algo or {}).get("quality") or {}
+    notes = []
+    for side, name in (("a", "检材"), ("b", "样本")):
+        item = q.get(side) or {}
+        if item.get("usable") is False:
+            notes.append(f"{name}{item.get('note') or '图像质量不足'}")
+        elif item.get("sharp_level") == "一般":
+            notes.append(f"{name}清晰度一般")
+    return "；".join(notes)
+
+
+def is_low_quality(algo: dict) -> bool:
+    q = (algo or {}).get("quality") or {}
+    for side in ("a", "b"):
+        item = q.get(side) or {}
+        if item.get("usable") is False:
+            return True
+    return False
+
+
 def usable_count(pairs: list[dict]) -> int:
     """可用样本数（通过书写状态筛查、未被剔除的样本）。"""
     return sum(1 for p in pairs if p.get("usable", True))
 
 
-def gate(n_usable: int) -> dict:
-    """样本量门控：有可用样本即评级；样本少只降置信度并提示。"""
-    if n_usable >= MIN_SAMPLES:
-        return {"status": "issued",
-                "reason": "" if n_usable >= 3 else
-                f"可用样本仅 {n_usable} 份，未估计书写人自身书写变异，置信度低"}
+def gate(n_usable: int, algo: dict | None = None) -> dict:
+    """样本量门控：有可用样本即评级；样本少/图像质量差只降置信度并提示。"""
+    reasons = []
+    if n_usable < MIN_SAMPLES:
+        return {
+            "status": "insufficient",
+            "reason": "无可用样本（全部经书写状态筛查剔除），无法评级",
+        }
+    if n_usable < 3:
+        reasons.append(f"可用样本仅 {n_usable} 份，未估计书写人自身书写变异，置信度低")
+    if algo is not None:
+        qn = quality_note(algo)
+        if qn:
+            reasons.append(qn + "，置信度低")
+        dec = (algo.get("decision") or "")
+        if dec == "uncertain":
+            reasons.append("算法双阈值决策为存疑（拒识带/边界），置信度低")
     return {
-        "status": "insufficient",
-        "reason": "无可用样本（全部经书写状态筛查剔除），无法评级",
+        "status": "issued",
+        "reason": "；".join(reasons),
     }
 
 
